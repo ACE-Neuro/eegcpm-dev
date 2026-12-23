@@ -7,7 +7,7 @@ import hashlib
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Union
 
 import numpy as np
 import pandas as pd
@@ -37,8 +37,14 @@ class ResponseSpec(BaseModel):
         description="Response categories, e.g., {'correct': 1, 'incorrect': 0, 'too_fast': -1}"
     )
     rt_column: Optional[str] = Field(None, description="Column name for reaction time (if available)")
-    rt_min: Optional[float] = Field(None, description="Minimum valid RT (ms)")
-    rt_max: Optional[float] = Field(None, description="Maximum valid RT (ms)")
+    rt_units: Literal["ms", "s"] = Field(
+        "s",
+        description="Units of BOTH rt_column values and rt_min/rt_max/select(rt=...) "
+                    "bounds (bounds are compared directly to rt_column values; "
+                    "BIDS default is 's' seconds — set 'ms' when rt_column is e.g. rt_ms)",
+    )
+    rt_min: Optional[float] = Field(None, description="Minimum valid RT in rt_units (default ms)")
+    rt_max: Optional[float] = Field(None, description="Maximum valid RT in rt_units (default ms)")
 
 
 class BinSpec(BaseModel):
@@ -89,6 +95,15 @@ class TaskConfig(BaseModel):
     conditions: List[ConditionSpec] = Field(..., description="Experimental conditions")
     response_mapping: Optional[ResponseSpec] = Field(None, description="Behavioral response specification")
     binning: Optional[List[BinSpec]] = Field(None, description="Trial binning specifications")
+
+    # Optional explicit metadata column holding condition labels (default None =
+    # legacy matching against metadata 'trial_type' via ConditionSpec.event_codes).
+    condition_column: Optional[str] = Field(
+        None,
+        description="Metadata column holding condition labels (e.g. 'condition'); "
+                    "when set, condition selection matches ConditionSpec.name "
+                    "(and event_codes) against this column",
+    )
 
     # ERP components to extract (for ERP feature extraction stage)
     erp_components: Optional[List[ERPComponentSpec]] = Field(
@@ -321,7 +336,7 @@ class TrialSorter:
         where: Optional[str] = None,
         conditions: Optional[List[str]] = None,
         response: Optional[str] = None,
-        accuracy: Optional[int] = None,
+        accuracy: Optional[Any] = None,
         rt: tuple = (None, None),
         group: Optional[str] = None,
     ) -> Union[
@@ -333,15 +348,19 @@ class TrialSorter:
         Predicates (AND-combined):
         - ``where``: pandas query string evaluated on the metadata.
         - ``conditions``: list of condition names (subset of
-          ``self.config.conditions``); their ``event_codes`` are matched
-          against the metadata ``trial_type`` column.
+          ``self.config.conditions``); when ``condition_column`` is set on the
+          task config, ``ConditionSpec.name`` and ``event_codes`` are matched
+          against ``metadata[condition_column]``; otherwise ``event_codes``
+          are matched against ``metadata['trial_type']``.
         - ``response``: category name from
           ``self.config.response_mapping.categories``.
-        - ``accuracy``: 0 or 1, matched against
-          ``self.config.response_mapping.response_column``.
-        - ``rt``: ``(lo, hi)`` bounds in the units of
-          ``self.config.response_mapping.rt_column``; ``None`` means open.
-          Trials with missing RT are excluded when a bound is set.
+        - ``accuracy``: 1, 0, ``'correct'`` or ``'incorrect'``, matched against
+          ``self.config.response_mapping.response_column`` (or ``'accuracy'``
+          when no response_mapping is configured) across both categorical and
+          1/0 encodings.
+        - ``rt``: ``(lo, hi)`` bounds in ``response_mapping.rt_units`` (default
+          ``'s'`` seconds, must match ``rt_column`` units); ``None`` means open. Trials with
+          missing RT are excluded when a bound is set.
 
         ``group`` changes the return signature: when it names a
         ``BinSpec`` from ``self.config.binning``, the (filtered) trials are
@@ -382,14 +401,22 @@ class TrialSorter:
                     f"Unknown condition(s) {unknown}. "
                     f"Available conditions: {list(available)}"
                 )
+            condition_col = getattr(self.config, "condition_column", None)
             codes: List[Any] = []
             for name in conditions:
-                for code in available[name].event_codes:
+                cond_items = (
+                    [available[name].name] + list(available[name].event_codes)
+                    if condition_col
+                    else list(available[name].event_codes)
+                )
+                for code in cond_items:
                     if code not in codes:
                         codes.append(code)
             spec["conditions"] = conditions
             spec["condition_codes"] = list(codes)
-            mask &= build_mask(metadata, conditions=codes)
+            if condition_col:
+                spec["condition_column"] = condition_col
+            mask &= build_mask(metadata, conditions=codes, condition_column=condition_col)
 
         if response is not None:
             rm = self.config.response_mapping
@@ -411,19 +438,22 @@ class TrialSorter:
             )
 
         if accuracy is not None:
-            if accuracy not in (0, 1):
-                raise ValueError(f"accuracy must be 0, 1 or None, got {accuracy!r}")
-            rm = self.config.response_mapping
-            if rm is None:
+            acc_key = accuracy.strip().lower() if isinstance(accuracy, str) else accuracy
+            if acc_key not in (0, 1, "correct", "incorrect"):
                 raise ValueError(
-                    "No response_mapping defined in task config; "
-                    "cannot select by accuracy"
+                    f"accuracy must be 0, 1, 'correct', 'incorrect' or None, got {accuracy!r}"
                 )
-            spec["accuracy"] = int(accuracy)
+            rm = self.config.response_mapping
+            acc_col = rm.response_column if rm is not None else "accuracy"
+            if not isinstance(acc_key, str) and acc_key in (0, 1):
+                spec["accuracy"] = int(acc_key)
+            else:
+                spec["accuracy"] = acc_key
+            spec["accuracy_column"] = acc_col
             mask &= build_mask(
                 metadata,
-                accuracy=int(accuracy),
-                accuracy_column=rm.response_column,
+                accuracy=acc_key,
+                accuracy_column=acc_col,
             )
 
         if rt is None:
@@ -636,6 +666,38 @@ class TrialSorter:
                                 matching_event_names.append(event_name)
                     elif isinstance(code, str) and code in epochs.event_id:
                         matching_event_names.append(code)
+
+                if not matching_event_names and metadata is not None:
+                    cond_col = getattr(self.config, "condition_column", None)
+                    if cond_col and cond_col in metadata.columns:
+                        from eegcpm.modules.epochs.trial_filter import build_mask as _bm
+                        md_mask = _bm(
+                            metadata,
+                            conditions=[condition.name] + list(condition.event_codes),
+                            condition_column=cond_col,
+                        )
+                        if int(md_mask.sum()) > 0:
+                            condition_epochs = epochs[md_mask]
+                            selection = getattr(condition_epochs, "selection", None)
+                            mask = None
+                            if selection is not None:
+                                mask = np.zeros(len(epochs), dtype=bool)
+                                mask[np.asarray(selection, dtype=int)] = True
+                            sorted_epochs[condition.name] = {
+                                'epochs': condition_epochs,
+                                'n_trials': len(condition_epochs),
+                                'description': condition.description,
+                                'selection_record': self._make_record(
+                                    epochs,
+                                    condition_epochs,
+                                    {
+                                        "condition": condition.name,
+                                        "condition_column": cond_col,
+                                    },
+                                    mask=mask,
+                                ),
+                            }
+                            continue
 
                 if not matching_event_names:
                     raise ValueError(

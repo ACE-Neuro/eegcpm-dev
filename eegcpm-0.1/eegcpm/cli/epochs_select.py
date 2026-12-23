@@ -80,6 +80,22 @@ def parse_rt_bound(token: Any) -> Optional[float]:
     return value
 
 
+def parse_accuracy_arg(token: Any) -> Any:
+    """Argparse type for ``--accuracy``: 1 / 0 (int) or 'correct' / 'incorrect'."""
+    if token in (0, 1):
+        return int(token)
+    s = str(token).strip().lower()
+    if s == "0":
+        return 0
+    if s == "1":
+        return 1
+    if s in ("correct", "incorrect"):
+        return s
+    raise argparse.ArgumentTypeError(
+        f"accuracy must be 0, 1, 'correct' or 'incorrect', got {token!r}"
+    )
+
+
 def parse_rt_bounds(rt: Optional[Sequence[Any]]) -> Tuple[Optional[float], Optional[float]]:
     """Parse ``--rt LO HI`` into a ``(lo, hi)`` tuple."""
     if rt is None:
@@ -484,8 +500,10 @@ def epochs_select_command(args: argparse.Namespace) -> int:
         print(f"❌ {exc}")
         return 1
 
-    if args.accuracy is not None and args.accuracy not in (0, 1):
-        print(f"❌ --accuracy must be 0 or 1, got {args.accuracy!r}")
+    if isinstance(args.accuracy, str):
+        args.accuracy = args.accuracy.strip().lower()
+    if args.accuracy is not None and args.accuracy not in (0, 1, "correct", "incorrect"):
+        print(f"❌ --accuracy must be 0, 1, 'correct' or 'incorrect', got {args.accuracy!r}")
         return 1
     if args.split_parts < 1:
         print(f"❌ --split-parts must be >= 1, got {args.split_parts!r}")
@@ -647,10 +665,10 @@ def add_epochs_select_parser(subparsers) -> argparse.ArgumentParser:
                         help="Condition names from the task config to keep")
     parser.add_argument("--response", type=str,
                         help="Response category from the task config")
-    parser.add_argument("--accuracy", type=int, choices=[0, 1],
-                        help="Keep correct (1) or incorrect (0) trials")
+    parser.add_argument("--accuracy", type=parse_accuracy_arg, default=None,
+                        help="Keep correct (1 or 'correct') or incorrect (0 or 'incorrect') trials")
     parser.add_argument("--rt", type=str, nargs=2, metavar=("LO", "HI"),
-                        help="RT bounds in seconds; 'none' for an open bound")
+                        help="RT bounds in response_mapping.rt_units (default ms); 'none' for an open bound")
     parser.add_argument("--where", type=str,
                         help="pandas query on the trial metadata "
                              "(use backticks for dotted column names)")

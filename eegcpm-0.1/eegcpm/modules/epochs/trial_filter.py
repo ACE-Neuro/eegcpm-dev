@@ -73,6 +73,51 @@ def _match_any(values: pd.Series, candidates: Sequence[Any]) -> np.ndarray:
     )
 
 
+_ACCURACY_EQUIV = {
+    "correct": {"correct", "1", "1.0", "true"},
+    "incorrect": {"incorrect", "0", "0.0", "false"},
+}
+
+
+def _accuracy_mask(values: pd.Series, target: Any) -> np.ndarray:
+    """Match accuracy values across string ('correct'/'incorrect') and 1/0 encodings.
+
+    Missing values (NaN / None / 'n/a') never match either category — important
+    for outcomes like ``stop_success`` or ``false_alarm`` whose accuracy field
+    is undefined.
+    """
+    key: Optional[str] = None
+    if isinstance(target, (bool, np.bool_)):
+        key = "correct" if bool(target) else "incorrect"
+    elif isinstance(target, (int, np.integer)) and int(target) in (0, 1):
+        key = "correct" if int(target) == 1 else "incorrect"
+    elif isinstance(target, (float, np.floating)) and float(target) in (0.0, 1.0):
+        key = "correct" if int(target) == 1 else "incorrect"
+    elif isinstance(target, str) and target.strip().lower() in _ACCURACY_EQUIV:
+        key = target.strip().lower()
+
+    if key is None:
+        return _bool_numpy(values == target)
+
+    wanted = _ACCURACY_EQUIV[key]
+
+    def _matches(v: Any) -> bool:
+        if v is None or pd.isna(v):
+            return False
+        s = str(v).strip().lower()
+        if s in ("n/a", "nan", ""):
+            return False
+        if s in wanted:
+            return True
+        try:
+            f = float(s)
+        except ValueError:
+            return False
+        return bool(np.isfinite(f) and f.is_integer() and str(int(f)) in wanted)
+
+    return np.asarray([_matches(v) for v in values.to_numpy()], dtype=bool)
+
+
 def _bool_numpy(condition: Union[pd.Series, np.ndarray]) -> np.ndarray:
     """Convert a comparison result to a plain positional boolean ndarray.
 
@@ -151,6 +196,7 @@ def build_mask(
     rt_column: Optional[str] = None,
     accuracy_column: Optional[str] = None,
     trial_type_column: str = DEFAULT_TRIAL_TYPE_COLUMN,
+    condition_column: Optional[str] = None,
 ) -> np.ndarray:
     """Build a boolean mask from trial-level predicates (AND-combined).
 
@@ -161,13 +207,15 @@ def build_mask(
     where : str, optional
         pandas query string evaluated by :func:`query_mask`.
     conditions : sequence, optional
-        Trial-type values; rows whose ``trial_type_column`` value matches any
-        of them (canonically compared) are kept.
+        Condition values matched (canonically) against ``condition_column``
+        when given, otherwise ``trial_type_column``.
     response : optional
         Response value to match in ``response_column``.
     accuracy : optional
-        Accuracy value (0/1) to match in ``accuracy_column`` (falling back to
-        ``response_column`` when ``accuracy_column`` is None).
+        Accuracy value to match in ``accuracy_column`` (falling back to
+        ``response_column`` when ``accuracy_column`` is None). ``'correct'`` /
+        ``1`` and ``'incorrect'`` / ``0`` are interchangeable across string and
+        numeric accuracy columns; NaN never matches.
     rt : (lo, hi), optional
         Reaction-time bounds in the units of ``rt_column``; ``None`` means an
         open bound. Rows with missing RT are excluded when any bound is set.
@@ -175,6 +223,9 @@ def build_mask(
         Column overrides.
     trial_type_column : str
         Column holding trial-type labels (default ``'trial_type'``).
+    condition_column : str, optional
+        Explicit column holding condition labels (overrides ``trial_type_column``
+        for the ``conditions`` predicate only).
 
     Returns
     -------
@@ -193,8 +244,9 @@ def build_mask(
         mask &= query_mask(events_df, where)
 
     if conditions is not None:
-        _require_column(events_df, trial_type_column, "conditions filter")
-        mask &= _match_any(events_df[trial_type_column], conditions)
+        cond_col = condition_column or trial_type_column
+        _require_column(events_df, cond_col, "conditions filter")
+        mask &= _match_any(events_df[cond_col], conditions)
 
     if response is not None:
         if response_column is None:
@@ -212,7 +264,7 @@ def build_mask(
                 "by accuracy"
             )
         _require_column(events_df, accuracy_col, "accuracy filter")
-        mask &= _bool_numpy(events_df[accuracy_col] == accuracy)
+        mask &= _accuracy_mask(events_df[accuracy_col], accuracy)
 
     if rt is None:
         rt = (None, None)
@@ -246,8 +298,8 @@ def filter_by_rt(
     Args:
         events_df: Events dataframe with RT column
         rt_column: Name of RT column (default: "response_time")
-        rt_min: Minimum valid RT in seconds (reject faster)
-        rt_max: Maximum valid RT in seconds (reject slower)
+        rt_min: Minimum valid RT in the units of ``rt_column`` (reject faster)
+        rt_max: Maximum valid RT in the units of ``rt_column`` (reject slower)
 
     Returns:
         Filtered dataframe
@@ -261,28 +313,32 @@ def filter_by_rt(
 def filter_by_accuracy(
     events_df: pd.DataFrame,
     accuracy_column: str = DEFAULT_ACCURACY_COLUMN,
-    keep: str = "correct",
+    keep: Union[str, int] = "correct",
 ) -> pd.DataFrame:
     """
     Filter trials by response accuracy.
 
+    Works with both categorical accuracy columns ('correct'/'incorrect') and
+    binary 1/0 columns. Rows with missing accuracy never match.
+
     Args:
         events_df: Events dataframe with accuracy column
         accuracy_column: Name of accuracy column (default: "accuracy")
-        keep: Which trials to keep - "correct" or "incorrect"
+        keep: Which trials to keep - "correct" or "incorrect" (or 1 / 0)
 
     Returns:
         Filtered dataframe
     """
-    if keep == "correct":
-        value = 1
-    elif keep == "incorrect":
-        value = 0
+    keep_norm = keep.strip().lower() if isinstance(keep, str) else keep
+    if keep_norm == "correct" or keep_norm == 1:
+        target: Union[str, int] = "correct"
+    elif keep_norm == "incorrect" or keep_norm == 0:
+        target = "incorrect"
     else:
-        raise ValueError(f"Invalid keep value: {keep}. Use 'correct' or 'incorrect'")
+        raise ValueError(f"Invalid keep value: {keep!r}. Use 'correct' or 'incorrect'")
 
     mask = build_mask(
-        events_df, accuracy=value, accuracy_column=accuracy_column
+        events_df, accuracy=target, accuracy_column=accuracy_column
     )
     return events_df[mask].copy()
 
@@ -290,28 +346,35 @@ def filter_by_accuracy(
 def drop_missing_responses(
     events_df: pd.DataFrame,
     rt_column: str = DEFAULT_RT_COLUMN,
+    no_response_outcomes: Optional[Sequence[Any]] = None,
+    outcome_column: str = DEFAULT_TRIAL_TYPE_COLUMN,
 ) -> pd.DataFrame:
     """
-    Drop trials with missing responses.
+    Drop trials with missing responses (NaN or <= 0 RT).
 
     Args:
         events_df: Events dataframe
-        rt_column: Name of RT column (trials with NaN/0 RT are missing)
+        rt_column: Name of RT column (trials with NaN/<=0 RT are missing)
+        no_response_outcomes: Optional outcome labels representing intentional
+            non-responses (e.g. ``['stop_success', 'correct_rejection']``) that
+            are EXEMPT from missing-RT dropping.
+        outcome_column: Column matched against ``no_response_outcomes``
+            (default ``'trial_type'``; use ``'outcome_type'`` when outcomes were
+            joined onto stimulus rows).
 
     Returns:
         Filtered dataframe
 
     Raises:
-        ValueError: The RT column is missing (a configured "drop missing
-            responses" step that silently does nothing would corrupt the
-            analysis).
+        ValueError: The RT column (or requested outcome column) is missing.
     """
     _require_column(events_df, rt_column, "drop missing responses")
 
-    # Drop trials with NaN or 0 RT
-    mask = _bool_numpy(events_df[rt_column].notna()) & _bool_numpy(
-        events_df[rt_column] > 0
-    )
+    rt_num = pd.to_numeric(events_df[rt_column], errors="coerce")
+    mask = _bool_numpy(rt_num.notna()) & _bool_numpy(rt_num > 0)
+    if no_response_outcomes:
+        _require_column(events_df, outcome_column, "no_response_outcomes exemption")
+        mask = mask | _match_any(events_df[outcome_column], no_response_outcomes)
 
     return events_df[mask].copy()
 
@@ -378,7 +441,12 @@ def apply_trial_filters(
 
     # 2. Missing responses
     if filters_config.drop_missing_responses:
-        df = drop_missing_responses(df, rt_column=filters_config.rt_field)
+        df = drop_missing_responses(
+            df,
+            rt_column=filters_config.rt_field,
+            no_response_outcomes=getattr(filters_config, "no_response_outcomes", None),
+            outcome_column=getattr(filters_config, "outcome_column", DEFAULT_TRIAL_TYPE_COLUMN),
+        )
 
     # 3. RT bounds
     if filters_config.rt_min is not None or filters_config.rt_max is not None:
