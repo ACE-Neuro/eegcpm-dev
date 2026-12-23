@@ -14,6 +14,8 @@ description: 'Sustained attention / inhibitory-control task (auditory modality).
   sounds (non-target).'
 
 task_type: event-related
+tsv_filter_col: phase
+tsv_filter_val: main
 
 primary_event:
   name: all_stimuli

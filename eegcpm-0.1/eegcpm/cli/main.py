@@ -1,20 +1,20 @@
 """Main CLI entry point for EEGCPM."""
 
-import sys
 import argparse
+import sys
 from pathlib import Path
 
-from .status import status_command
+from .connectivity import connectivity_command
+from .epochs import discover_events_command, epochs_command
+from .epochs_select import add_epochs_select_parser, epochs_select_command
+from .features import add_features_parser, features_command, validate_features_args
+from .hpc import add_hpc_parser, hpc_command
+from .import_qc import import_qc_command
+from .predict import add_predict_parser, predict_command
 from .preprocess import preprocess_command
 from .resume import resume_command
-from .import_qc import import_qc_command
-from .epochs import epochs_command, discover_events_command
-from .epochs_select import add_epochs_select_parser, epochs_select_command
 from .source_reconstruct import source_reconstruct_command
-from .connectivity import connectivity_command
-from .features import features_command, add_features_parser, validate_features_args
-from .hpc import add_hpc_parser, hpc_command
-from .predict import predict_command, add_predict_parser
+from .status import status_command
 
 
 def main():
@@ -265,8 +265,21 @@ For more information: https://github.com/clivehywong/eegcpm-dev
     epochs_parser.add_argument(
         '--preprocessing',
         type=str,
-        required=True,
-        help='Preprocessing pipeline variant (e.g., optimal, standard)'
+        required=False,
+        default=None,
+        help='Preprocessing pipeline variant (optional if depends_on.preprocessing in epochs config)'
+    )
+    epochs_parser.add_argument(
+        '--task-config',
+        type=Path,
+        default=None,
+        help='Explicit TaskConfig YAML path (overrides default task lookup)'
+    )
+    epochs_parser.add_argument(
+        '--bids-root',
+        type=Path,
+        default=None,
+        help='BIDS root directory containing sub-*/ses-*/eeg/*_events.tsv (default: {project}/bids)'
     )
     epochs_parser.add_argument(
         '--task',
@@ -475,7 +488,9 @@ For more information: https://github.com/clivehywong/eegcpm-dev
         elif args.command == 'import-qc':
             import_qc_command(args)
         elif args.command == 'epochs':
-            epochs_command(args)
+            rc = epochs_command(args)
+            if rc:
+                sys.exit(int(rc))
         elif args.command == 'epochs-select':
             rc = epochs_select_command(args)
             if rc:

@@ -16,6 +16,8 @@ description: 'Sustained attention / inhibitory-control task (visual modality).
   withhold for nature images (non-target).'
 
 task_type: event-related
+tsv_filter_col: phase
+tsv_filter_val: main
 
 primary_event:
   name: all_stimuli

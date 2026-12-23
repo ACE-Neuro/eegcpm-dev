@@ -18,6 +18,8 @@ description: 'Spatial Stroop task (visual modality).
   match, incongruent trials conflict.'
 
 task_type: event-related
+tsv_filter_col: phase
+tsv_filter_val: main
 
 primary_event:
   name: all_stimuli
