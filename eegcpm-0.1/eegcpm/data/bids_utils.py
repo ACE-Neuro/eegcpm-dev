@@ -177,6 +177,7 @@ def find_eeg_run_files(
         {"files": List[Path], "file_type": str} on the first format match,
         or None if nothing is found.
     """
+    clean_subject = str(subject_id).removeprefix("sub-")
     session_dirs = sorted(d for d in subject_dir.glob("ses-*") if d.is_dir())
     if session_dirs:
         for ext, file_type in formats:
@@ -185,19 +186,17 @@ def find_eeg_run_files(
                 eeg_dir = ses_dir / "eeg"
                 if not eeg_dir.exists():
                     continue
-                ses_id = ses_dir.name  # e.g. "ses-01"
+                # ses_dir.name is already "ses-01": strip prefix so globs never build "ses-ses-01".
+                # Prefer explicit _run-* files over a run-less single file when both exist.
+                ses_id = ses_dir.name.removeprefix("ses-")
                 run_files = sorted(eeg_dir.glob(
-                    f"sub-{subject_id}_ses-{ses_id}_task-{task}_eeg.{ext}"))
-                if not run_files:
-                    # Try "_run-*" naming format
-                    run_files = sorted(eeg_dir.glob(
-                        f"sub-{subject_id}_{ses_id}_task-{task}_run-*_eeg.{ext}"))
+                    f"sub-{clean_subject}_ses-{ses_id}_task-{task}_run-*_eeg.{ext}"))
                 if run_files:
                     all_files.extend(run_files)
                 else:
                     single_file = eeg_dir / \
-                        f"sub-{subject_id}_{ses_id}_task-{task}_eeg.{ext}"
-                    if single_file.exists():
+                        f"sub-{clean_subject}_ses-{ses_id}_task-{task}_eeg.{ext}"
+                    if single_file.is_file():
                         all_files.append(single_file)
             if all_files:
                 return {"files": all_files, "file_type": file_type}
@@ -206,17 +205,13 @@ def find_eeg_run_files(
         if eeg_dir.exists():
             for ext, file_type in formats:
                 run_files = sorted(eeg_dir.glob(
-                    f"sub-{subject_id}_task-{task}_eeg.{ext}"))
-                if not run_files:
-                    # Try "_run-*" naming format
-                    run_files = sorted(eeg_dir.glob(
-                        f"sub-{subject_id}_task-{task}_run-*_eeg.{ext}"))
+                    f"sub-{clean_subject}_task-{task}_run-*_eeg.{ext}"))
                 if run_files:
                     return {"files": run_files, "file_type": file_type}
 
                 single_file = eeg_dir / \
-                    f"sub-{subject_id}_task-{task}_eeg.{ext}"
-                if single_file.exists():
+                    f"sub-{clean_subject}_task-{task}_eeg.{ext}"
+                if single_file.is_file():
                     return {"files": [single_file], "file_type": file_type}
 
     return None
@@ -401,15 +396,14 @@ def find_bids_files(
     pattern_parts = []
 
     if subject:
-        pattern_parts.append(f"sub-{subject}")
-        subject_pattern = f"sub-{subject}"
+        clean_subject = str(subject).removeprefix("sub-")
+        pattern_parts.append(f"sub-{clean_subject}")
+        subject_pattern = f"sub-{clean_subject}"
     else:
         subject_pattern = "sub-*"
 
     # Search in subject directories
     for subject_dir in sorted(bids_root.glob(subject_pattern)):
-        print("searching in subject directories with pattern:\t",
-              sorted(bids_root.glob(subject_pattern)))
         if not subject_dir.is_dir():
             continue
 
@@ -417,8 +411,8 @@ def find_bids_files(
         search_dirs = []
 
         if session:
-            ses_dir = subject_dir / f"ses-{session}"
-            print("session dir path:\t", ses_dir)
+            clean_session = str(session).removeprefix("ses-")
+            ses_dir = subject_dir / f"ses-{clean_session}"
             if ses_dir.exists():
                 search_dirs.append(ses_dir)
         else:
@@ -487,26 +481,22 @@ def find_subject_runs(
         List of runs, sorted by run number
     """
 
-    print("find subject runs's root path:\t", bids_root)
-    # Find all files for this subject/task (legacy)
-    # files = find_bids_files(
-    #     bids_root,
-    #     subject=subject,
-    #     session=session,
-    #     task=None  # Don't filter by task yet
-    # )
+    bids_root = Path(bids_root)
+    clean_subject = str(subject).removeprefix("sub-")
+    clean_session = str(session).removeprefix("ses-") if session is not None else None
 
-    # Find all files for this subject/task
-    subject_dir = bids_root / f"sub-{subject}"
-    # print(f"print subject path", path)
+    subject_dir = bids_root / f"sub-{clean_subject}"
     results = find_eeg_run_files(
         subject_dir,
-        subject_id=subject,
+        subject_id=clean_subject,
         task=task,
     )
+    if not results:
+        return []
 
-    files = results.get("files", None)
-    print("find subject runs's find_bids_files:\t", results.get("files"))
+    files = results.get("files") or []
+    if not files:
+        return []
 
     # Convert to BIDS-compliant and filter
     runs = []
@@ -530,9 +520,13 @@ def find_subject_runs(
             extension=f.suffix,
         ).to_bids_compliant()
 
-        print(f"bids_file: ", bids_file)
-
-        if bids_file.task == task:
+        # Session-less recordings (session == "") are valid inputs: callers such as
+        # RunProcessor default session='01', so keep session-less files when filtered.
+        if bids_file.task == task and (
+            clean_session is None
+            or not bids_file.session
+            or str(bids_file.session).removeprefix("ses-") == clean_session
+        ):
             runs.append(bids_file)
 
     # Sort by run number
