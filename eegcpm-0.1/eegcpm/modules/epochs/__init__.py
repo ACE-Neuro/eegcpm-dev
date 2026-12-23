@@ -42,6 +42,8 @@ class EpochExtractionModule(RawDataModule):
         self.event_id = config.get("event_id", None)
         self.detrend = config.get("detrend", None)
         self.decim = config.get("decim", 1)
+        # Opt-in cached EEG QC metrics in epochs.metadata (default False = unchanged)
+        self.compute_eeg_metrics = bool(config.get("compute_eeg_metrics", False))
 
         # Parse rejection config (supports nested dict or flat)
         # Nested: config has "rejection": {"strategy": ..., "reject": ..., "flat": ...}
@@ -209,6 +211,27 @@ class EpochExtractionModule(RawDataModule):
                 rejection_stats["n_rejected_autoreject"] = n_before_autoreject - len(epochs)
                 rejection_stats["autoreject_log"] = ar_log
 
+            # Optional cached EEG QC metrics attached to surviving epochs' metadata.
+            # Computed AFTER rejection/autoreject on epochs.get_data() so row order
+            # matches surviving epochs and epochs.metadata 1:1 even after drops.
+            eeg_metrics_columns: List[str] = []
+            if self.compute_eeg_metrics:
+                metrics_df = self._compute_epoch_eeg_metrics(epochs, raw)
+                eeg_metrics_columns = [str(c) for c in metrics_df.columns]
+                base_md = (
+                    epochs.metadata.reset_index(drop=True)
+                    if epochs.metadata is not None
+                    else pd.DataFrame(index=np.arange(len(epochs)))
+                )
+                overlap_cols = sorted(set(base_md.columns) & set(eeg_metrics_columns))
+                if overlap_cols:
+                    raise ValueError(
+                        f"compute_eeg_metrics column collision with existing metadata columns: {overlap_cols}"
+                    )
+                combined_md = pd.concat([base_md, metrics_df.reset_index(drop=True)], axis=1)
+                epochs.metadata = combined_md
+                self._check_metadata_alignment(epochs, combined_md)
+
             # Compute ERPs
             erps = {}
             for condition in event_id:
@@ -289,6 +312,8 @@ class EpochExtractionModule(RawDataModule):
                     "metadata_source": (
                         str(metadata_source) if metadata_source else None
                     ),
+                    "compute_eeg_metrics": self.compute_eeg_metrics,
+                    "eeg_metrics_columns": eeg_metrics_columns,
                     "rejection": {
                         "strategy": self.rejection_strategy,
                         "reject_thresholds": self.reject,
@@ -317,6 +342,105 @@ class EpochExtractionModule(RawDataModule):
                 "metadata/epochs alignment lost during epoching: "
                 f"{n_meta} metadata rows for {len(epochs)} epochs"
             )
+
+    def _compute_epoch_eeg_metrics(self, epochs: mne.Epochs, raw: mne.io.BaseRaw) -> pd.DataFrame:
+        """Compute per-epoch EEG quality columns in µV aligned to surviving epochs.
+
+        Columns:
+        - ``ptp_max_uv`` / ``ptp_p95_uv``: max / 95th percentile peak-to-peak (µV)
+          across non-bad EEG channels (excludes ``epochs.info['bads']`` so a single
+          noisy bad channel does not poison the whole-epoch summary).
+        - ``max_abs_uv``: max absolute amplitude (µV) across non-bad EEG channels.
+        - ``n_bad_eeg_channels``: count of EEG channels in ``epochs.info['bads']``.
+        - ``ptp_uv__<channel>``: per-EEG-channel peak-to-peak (µV), including bad
+          channels, so post-hoc filters can define arbitrary channel/ROI subsets.
+        - ``bad_annot_overlap``: bool — whether MNE's own ``reject_by_annotation=True``
+          would reject this epoch due to annotations on ``raw`` (computed via a
+          non-preloaded reference ``mne.Epochs`` with ``drop_bad()`` and the same
+          ``reject_tmin``/``reject_tmax`` window bounds so MNE semantics are exact).
+          When original ``reject_by_annotation=True`` (default), overlapping epochs
+          were already dropped so this column is all False — it is meaningful in
+          cache mode (``reject_by_annotation=False``).
+
+        Metrics reflect the stored epoch data (``epochs.get_data(..., units='uV')``,
+        i.e. baseline-corrected and unprojected EEG in µV). Peak-to-peak is
+        shift-invariant; ``max_abs_uv`` is measured after baseline correction.
+        They are never used to reject inside this method and can be queried post
+        hoc at any threshold (e.g. on ``reject=None`` caches).
+        """
+        n_epochs = len(epochs)
+        if n_epochs == 0:
+            raise ValueError("compute_eeg_metrics=True but epochs has zero surviving epochs")
+        eeg_picks = mne.pick_types(epochs.info, eeg=True, exclude=[])
+        if len(eeg_picks) == 0:
+            raise ValueError("compute_eeg_metrics=True but epochs has no EEG channels")
+
+        ch_names_all = [epochs.ch_names[p] for p in eeg_picks]
+        bads_set = set(epochs.info.get("bads", []))
+        good_idx = [i for i, ch in enumerate(ch_names_all) if ch not in bads_set]
+        if not good_idx:
+            raise ValueError("compute_eeg_metrics=True but all EEG channels are marked bad")
+
+        # Per-channel unit conversion via MNE (µV for EEG), matching stored unprojected data
+        data_uv = epochs.get_data(picks=eeg_picks, units="uV")
+        ptp_uv = np.ptp(data_uv, axis=-1)
+
+        metrics: Dict[str, Any] = {
+            "ptp_max_uv": ptp_uv[:, good_idx].max(axis=1),
+            "ptp_p95_uv": np.percentile(ptp_uv[:, good_idx], 95, axis=1),
+            "max_abs_uv": np.abs(data_uv[:, good_idx, :]).max(axis=(1, 2)),
+            "n_bad_eeg_channels": np.full(
+                n_epochs, len(bads_set.intersection(ch_names_all)), dtype=int
+            ),
+        }
+        seen_cols = set()
+        for i, ch in enumerate(ch_names_all):
+            safe_ch = re.sub(r"[^A-Za-z0-9_]", "_", ch)
+            col = f"ptp_uv__{safe_ch}"
+            if col in seen_cols:
+                raise ValueError(f"Duplicate sanitized EEG channel metric column name: {col}")
+            seen_cols.add(col)
+            metrics[col] = ptp_uv[:, i]
+
+        if raw.annotations is not None and len(raw.annotations) > 0:
+            ref = mne.Epochs(
+                raw,
+                events=epochs.events,
+                event_id=epochs.event_id,
+                tmin=self.tmin,
+                tmax=self.tmax,
+                baseline=None,
+                decim=self.decim,
+                proj=False,
+                preload=False,
+                reject=None,
+                flat=None,
+                reject_tmin=self.reject_tmin,
+                reject_tmax=self.reject_tmax,
+                reject_by_annotation=True,
+                verbose=False,
+            )
+            # With preload=False MNE defers annotation rejection until drop_bad() / load_data()
+            ref.drop_bad()
+            if len(ref.drop_log) != n_epochs:
+                raise RuntimeError(
+                    f"bad_annot_overlap reference drop_log length {len(ref.drop_log)} "
+                    f"!= surviving epochs {n_epochs} (boundary or event_id filtering mismatch)"
+                )
+            metrics["bad_annot_overlap"] = np.array(
+                [
+                    any(
+                        str(d) and not str(d).startswith("TOO_") and str(d) != "NO_DATA"
+                        for d in dl
+                    )
+                    for dl in ref.drop_log
+                ],
+                dtype=bool,
+            )
+        else:
+            metrics["bad_annot_overlap"] = np.zeros(n_epochs, dtype=bool)
+
+        return pd.DataFrame(metrics)
 
     def _apply_autoreject(self, epochs: mne.Epochs) -> Tuple[mne.Epochs, Optional[Dict]]:
         """
