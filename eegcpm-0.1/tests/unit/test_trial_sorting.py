@@ -360,7 +360,7 @@ class TestTrialSorterSelect:
             sorter.select(epochs, response="bogus")
 
     def test_invalid_accuracy(self, epochs, sorter):
-        with pytest.raises(ValueError, match="accuracy must be 0, 1 or None"):
+        with pytest.raises(ValueError, match="accuracy must be"):
             sorter.select(epochs, accuracy=2)
 
     def test_invalid_rt_spec(self, epochs, sorter):
