@@ -46,10 +46,26 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/mne_data
-          key: mne-fsaverage-${{ runner.os }}-${{ hashFiles('eegcpm-0.1/pyproject.toml') }}
+          # fsaverage contents do not depend on pyproject.toml: keying by pyproject hash
+          # busted the 424 MB cache on every packaging change and forced an OSF download.
+          # restore-keys lets a new exact key restore an existing fsaverage cache first.
+          key: mne-fsaverage-${{ runner.os }}-v1
+          restore-keys: |
+            mne-fsaverage-${{ runner.os }}-
 
       - name: Fetch fsaverage (the only allowed download)
-        run: python -c "import mne; mne.datasets.fetch_fsaverage(verbose=True)"
+        # Bounded retry on transient OSF 5xx; still fails loudly if all attempts fail.
+        # The 'fsaverage subset must not skip' step below independently fails on any skip.
+        run: |
+          for attempt in 1 2 3; do
+            if python -c "import mne; mne.datasets.fetch_fsaverage(verbose=True)"; then
+              exit 0
+            fi
+            echo "fetch_fsaverage attempt ${attempt} failed; retrying in 20 s..."
+            sleep 20
+          done
+          echo "::error::fetch_fsaverage failed after 3 attempts"
+          exit 1
 
       - name: Standard unit suite (§0.1)
         # specparam/fooof are intentionally not installed; those two files are
