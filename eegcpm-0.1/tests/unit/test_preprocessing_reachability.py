@@ -7,7 +7,8 @@ R-004: pinned variance/kurtosis/spectrum >3-SD detector must:
   - NOT immediately interpolate (mark-only)
 
 R-005: ASR must:
-  - pass the real repair/rejection mask to the manifest
+  - report the real repair/rejection fractions and burden in its step
+    metadata (B3: full-length repair; no info['temp'], no pre/post guess)
   - assert non-zero burden on a burst fixture (NOT all-zero)
 
 R-006: block rejection must:
@@ -26,14 +27,12 @@ from eegcpm.modules.preprocessing.steps.bad_channels_pinned import (
     detect_bad_channels,
     apply_bad_channels,
 )
+from eegcpm.modules.preprocessing.steps.base import RecordingExcluded
 from eegcpm.modules.preprocessing.steps.channel_roles import (
     ChannelRolesStep,
     EGI_129_REFERENCE_CHANNEL,
 )
-from eegcpm.modules.preprocessing.hbn_langer_chain import (
-    _derive_asr_burden,
-    build_hbn_langer_chain,
-)
+from eegcpm.modules.preprocessing.steps.asr import ASRStep
 
 
 def _make_egi_129_raw_with_montage(duration_s=10, sfreq=500, seed=42,
@@ -62,9 +61,10 @@ def _make_egi_129_raw_with_montage(duration_s=10, sfreq=500, seed=42,
 def test_pinned_detector_marks_high_amplitude_channels():
     """A channel with large amplitude should be detected."""
     raw = _make_egi_129_raw_with_montage(n_bad_channels=3, bad_amplitude=50.0)
-    # Apply channel roles so Cz has is_reference
+    # Apply channel roles; the exemption travels as metadata (P1-F5)
     raw, _ = ChannelRolesStep().process(raw, {})
-    bads = detect_bad_channels(raw, threshold_sd=THRESHOLD_SD)
+    bads, _report = detect_bad_channels(
+        raw, threshold_sd=THRESHOLD_SD, exempt=(EGI_129_REFERENCE_CHANNEL,))
     assert "E1" in bads or "E2" in bads or "E3" in bads, (
         f"Pinned detector did not flag the high-amplitude channels; "
         f"got {bads}"
@@ -72,31 +72,36 @@ def test_pinned_detector_marks_high_amplitude_channels():
 
 
 def test_pinned_detector_caps_at_max_bad_channels():
-    """The detector caps bad channels at MAX_BAD_CHANNELS."""
+    """The old silent cap was replaced by exclusion (P1-F5): MORE than
+    MAX_BAD_CHANNELS detections raise ``RecordingExcluded`` with the full
+    detected list — never a truncated bad list."""
     # Inject MORE than MAX_BAD_CHANNELS high-amplitude channels
     raw = _make_egi_129_raw_with_montage(
         n_bad_channels=MAX_BAD_CHANNELS + 5, bad_amplitude=100.0)
     raw, _ = ChannelRolesStep().process(raw, {})
-    bads = detect_bad_channels(raw, threshold_sd=THRESHOLD_SD)
-    assert len(bads) <= MAX_BAD_CHANNELS, (
-        f"Detector returned {len(bads)} bads; cap is "
-        f"{MAX_BAD_CHANNELS}"
-    )
+    with pytest.raises(RecordingExcluded) as excinfo:
+        detect_bad_channels(
+            raw, threshold_sd=THRESHOLD_SD, exempt=(EGI_129_REFERENCE_CHANNEL,))
+    assert excinfo.value.reason == "too_many_bad_channels"
+    assert excinfo.value.metrics["n_detected"] > MAX_BAD_CHANNELS
+    assert len(excinfo.value.metrics["detected"]) == excinfo.value.metrics["n_detected"]
 
 
 def test_pinned_detector_exempts_cz_before_detection():
-    """Cz is exempt BEFORE detection. Even if Cz is identically
-    zero (which would otherwise be flagged by the variance
-    detector), it is NEVER in the bad list."""
+    """Cz is exempt BEFORE detection via ``exempt=``. Even if Cz is identically
+    zero (which would otherwise be flagged by the flat/variance detector), it is
+    NEVER in the bad list."""
     raw = _make_egi_129_raw_with_montage(n_bad_channels=2, bad_amplitude=50.0)
     raw, _ = ChannelRolesStep().process(raw, {})
     # Cz is the recording reference; it's identically zero pre-ref
     cz_idx = raw.ch_names.index(EGI_129_REFERENCE_CHANNEL)
     raw._data[cz_idx] = 0.0   # fully zero
-    bads = detect_bad_channels(raw, threshold_sd=THRESHOLD_SD)
+    bads, report = detect_bad_channels(
+        raw, threshold_sd=THRESHOLD_SD, exempt=(EGI_129_REFERENCE_CHANNEL,))
     assert EGI_129_REFERENCE_CHANNEL not in bads, (
         f"Cz was incorrectly flagged as bad: {bads}"
     )
+    assert EGI_129_REFERENCE_CHANNEL not in report["flat"]
 
 
 def test_pinned_detector_apply_does_not_interpolate():
@@ -104,8 +109,9 @@ def test_pinned_detector_apply_does_not_interpolate():
     later step (not applied here)."""
     raw = _make_egi_129_raw_with_montage(n_bad_channels=2, bad_amplitude=50.0)
     raw, _ = ChannelRolesStep().process(raw, {})
-    new_bads = detect_bad_channels(raw, threshold_sd=THRESHOLD_SD)
-    raw = apply_bad_channels(raw, new_bads)
+    new_bads, _report = detect_bad_channels(
+        raw, threshold_sd=THRESHOLD_SD, exempt=(EGI_129_REFERENCE_CHANNEL,))
+    raw = apply_bad_channels(raw, new_bads, exempt=(EGI_129_REFERENCE_CHANNEL,))
     # The data values are unchanged (mark-only)
     pre_data = raw._data.copy()
     # The bads list is updated
@@ -114,59 +120,88 @@ def test_pinned_detector_apply_does_not_interpolate():
     assert np.array_equal(pre_data, raw._data)
 
 
-# --- R-005: ASR real mask ---
+# --- R-005: ASR real burden metadata ---
 
-def test_derive_asr_burst_mask_non_zero_on_burst():
-    """A burst signal in pre-ASR that is removed in post-ASR
-    produces a non-zero mask."""
+def test_asr_step_reports_burst_repair():
+    """R-005 (rewritten in B3): a burst that ASR repairs produces a
+    non-zero repaired fraction in the ASRStep metadata.
+
+    The old ``_derive_asr_burden`` helper guessed the burden from pre/post
+    std ratios; ASRStep now reports eegprep's real rejected-window fraction
+    and its own repaired-sample detector, at full length.
+    """
     rng = np.random.RandomState(0)
     sfreq = 500
     n_channels, n_times = 5, 10000
     ch_names = [f"E{i}" for i in range(1, n_channels + 1)]
     info = mne.create_info(ch_names=ch_names, sfreq=sfreq, ch_types="eeg")
     pre_data = rng.randn(n_channels, n_times) * 1e-6
-    # Inject a burst: large amplitude in the middle
+    # Inject a burst: large amplitude in the middle (10-12 s).
     pre_data[:, 5000:6000] *= 100.0
-    pre_raw = mne.io.RawArray(pre_data.copy(), info.copy())
-    # Post-ASR: burst is repaired (data is back to baseline)
-    post_data = pre_data.copy()
-    post_data[:, 5000:6000] = rng.randn(n_channels, 1000) * 1e-6
-    post_raw = mne.io.RawArray(post_data, info.copy())
-    mask, rejected, repaired, burden = _derive_asr_burden(pre_raw, post_raw)
-    n_burst = int(mask.sum())
-    assert n_burst > 0, (
-        f"ASR burst mask is empty on a clear burst fixture; "
-        f"n_burst={n_burst}"
+    raw = mne.io.RawArray(pre_data.copy(), info.copy(), verbose=False)
+
+    out, meta = ASRStep(cutoff=20.0).process(raw, {})
+
+    assert meta["applied"] is True
+    assert meta["n_samples_before"] == meta["n_samples_after"] == n_times, (
+        "ASR changed the sample count; it must repair at full length"
     )
-    assert burden > 0.0, "ASR burden is zero; mask fabrication detected"
-    assert repaired > 0.0, "repaired fraction is zero on a burst fixture"
+    assert meta["repaired_fraction"] > 0.0, (
+        "repaired fraction is zero on a clear burst fixture; "
+        "the ASR repair was not detected"
+    )
+    assert meta["asr_burden"] > 0.0, "ASR burden is zero; mask fabrication detected"
+    assert meta["window_rejected_fraction"] > 0.0, (
+        "the burst window was not flagged by clean_windows"
+    )
+    assert out is raw, "ASR must write back into the original Raw"
+    # The burst is repaired (reduced), not merely annotated.
+    assert np.std(out.get_data()[:, 5000:6000]) < \
+        0.5 * np.std(pre_data[:, 5000:6000])
 
 
 # --- R-006: block rejection hard-fail ---
 
 def test_block_rejection_hard_fails_on_excessive_contamination():
-    """R-006: a recording with > 20% bad blocks must HARD-FAIL,
+    """R-006 + F4: a recording with > 20% bad blocks must HARD-FAIL,
     NOT silently truncate. The reachability test (R-006 explicitly
-    requires "a reachability test that actually raises")."""
-    # Direct invocation of the block_rejection step (NOT the
-    # whole chain) so we test the gate in isolation.
+    requires "a reachability test that actually raises") now asserts
+    the exclusion exception AND that the BAD_BLOCK annotations were
+    appended (never replacing the pre-existing ones) before the raise."""
     from eegcpm.modules.preprocessing.hbn_langer_chain import (
         _BlockRejectionStepWrapper,
     )
+    from eegcpm.modules.preprocessing.steps.base import RecordingExcluded
+
     rng = np.random.RandomState(42)
     sfreq = 500
-    n_channels, n_times = 5, 10_000   # 10 s = 5 blocks of 2 s
+    n_channels, n_times = 5, 10_000   # 20 s = 10 blocks of 2 s
     ch_names = [f"E{i}" for i in range(1, n_channels + 1)]
     info = mne.create_info(ch_names=ch_names, sfreq=sfreq, ch_types="eeg")
     data = rng.randn(n_channels, n_times) * 1e-6
-    # Contaminate 4 out of 5 blocks = 80% (>> 0.20)
+    # Contaminate the first 8000 samples: 8 of the 10 blocks = 80%
+    # (>> 0.20).
     for b in range(4):
         data[:, b * 2000: (b + 1) * 2000] *= 100.0
     raw = mne.io.RawArray(data, info)
+    # Pre-existing annotations must survive (F4: append, never replace).
+    raw.set_annotations(mne.Annotations([0.5], [0.0], ["stim_1"]))
+
     step = _BlockRejectionStepWrapper(max_rejected_fraction=0.20,
                                           window_seconds=2.0)
-    with pytest.raises(ValueError, match="block_rejection"):
+    with pytest.raises(RecordingExcluded) as excinfo:
         step.process(raw, {})
+
+    assert excinfo.value.reason == "block_rejection_fraction_exceeded"
+    assert excinfo.value.metrics["n_blocks_rejected"] == 8
+    assert excinfo.value.metrics["n_blocks_total"] == 10
+    descriptions = list(raw.annotations.description)
+    assert "stim_1" in descriptions, (
+        "pre-existing annotations were wiped by the block-rejection gate"
+    )
+    assert descriptions.count("BAD_BLOCK") == 8, (
+        "BAD_BLOCK annotations must be appended before the exclusion raise"
+    )
 
 
 def test_block_rejection_passes_on_clean_recording():
@@ -187,3 +222,40 @@ def test_block_rejection_passes_on_clean_recording():
     assert "n_blocks_rejected" in meta
     assert "n_blocks_total" in meta
     assert meta["n_blocks_rejected"] == 0
+
+
+def test_block_rejection_onsets_follow_sample_boundaries():
+    """Onsets/durations are computed from the integer block boundaries
+    ``int(window_seconds * sfreq)``, not the nominal ``window_seconds``
+    (audit minor: onset drift on odd sampling rates)."""
+    from eegcpm.modules.preprocessing.hbn_langer_chain import (
+        _BlockRejectionStepWrapper,
+    )
+    from eegcpm.modules.preprocessing.steps.base import RecordingExcluded
+
+    rng = np.random.RandomState(0)
+    sfreq = 333.3                      # 2.0 s -> 666 samples (not 666.6)
+    window_seconds = 2.0
+    window_samples = int(window_seconds * sfreq)
+    n_channels, n_blocks = 5, 4
+    n_times = n_blocks * window_samples
+    ch_names = [f"E{i}" for i in range(1, n_channels + 1)]
+    info = mne.create_info(ch_names=ch_names, sfreq=sfreq, ch_types="eeg")
+    data = rng.randn(n_channels, n_times) * 1e-6
+    # Contaminate exactly one block (index 2) = 25 % > 10 % gate.
+    data[:, 2 * window_samples: 3 * window_samples] *= 100.0
+    raw = mne.io.RawArray(data, info)
+
+    step = _BlockRejectionStepWrapper(max_rejected_fraction=0.10,
+                                      window_seconds=window_seconds)
+    with pytest.raises(RecordingExcluded) as excinfo:
+        step.process(raw, {})
+
+    expected_onset = 2 * window_samples / sfreq
+    onsets = excinfo.value.metrics["bad_block_onsets_s"]
+    assert onsets == pytest.approx([expected_onset])
+    assert onsets[0] != pytest.approx(2 * window_seconds)
+
+    durations = list(raw.annotations.duration)
+    assert durations == pytest.approx([window_samples / sfreq])
+    assert durations[0] != pytest.approx(window_seconds)

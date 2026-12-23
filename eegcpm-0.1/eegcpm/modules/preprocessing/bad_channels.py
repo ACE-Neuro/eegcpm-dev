@@ -11,11 +11,15 @@ Author: EEGCPM Development Team
 Created: 2025-01
 """
 
+import logging
+
 from typing import List, Optional, Set, Tuple, Union
 import mne
 import numpy as np
 from scipy import stats
 
+
+logger = logging.getLogger(__name__)
 
 class BadChannelDetector:
     """
@@ -67,6 +71,17 @@ class BadChannelDetector:
     """
 
     VALID_METHODS = ['variance', 'correlation', 'ransac', 'deviation', 'prep']
+
+    #: Montage-neighbour radius (head-frame metres) for the correlation
+    #: criterion: a channel is compared with the channels within this
+    #: distance instead of with the whole montage (P1-F18).
+    NEIGHBOUR_RADIUS_M: float = 0.05
+    #: Minimum number of neighbours per channel; if the radius finds fewer,
+    #: the closest channels are used instead.
+    MIN_NEIGHBOURS: int = 3
+    #: A channel whose variance is at/below this floor (V**2) is flat and
+    #: bad outright (it has no meaningful correlation structure).
+    FLAT_VARIANCE_FLOOR: float = 1e-20
 
     def __init__(
         self,
@@ -188,25 +203,87 @@ class BadChannelDetector:
 
         return bad_channels, scores
 
+    def _neighbour_indices(
+        self,
+        raw: mne.io.BaseRaw,
+        picks: np.ndarray,
+    ) -> List[np.ndarray]:
+        """Montage neighbours per pick (indices into ``picks``).
+
+        Neighbours are the channels within ``NEIGHBOUR_RADIUS_M`` in the
+        head frame; when fewer than ``MIN_NEIGHBOURS`` fall inside the
+        radius the closest channels are used; when the montage carries no
+        usable positions every other channel is a neighbour (documented
+        fallback — the criterion still works, just less spatially specific).
+        """
+        n = len(picks)
+        positions = np.array(
+            [raw.info['chs'][p]['loc'][:3] for p in picks], dtype=float
+        )
+        if not np.isfinite(positions).all() or not np.any(positions):
+            return [np.array([j for j in range(n) if j != i], dtype=int)
+                    for i in range(n)]
+
+        distances = np.linalg.norm(
+            positions[:, None, :] - positions[None, :, :], axis=2
+        )
+        neighbours: List[np.ndarray] = []
+        for i in range(n):
+            near = np.where(
+                (distances[i] <= self.NEIGHBOUR_RADIUS_M)
+                & (np.arange(n) != i)
+            )[0]
+            if near.size < self.MIN_NEIGHBOURS:
+                order = [j for j in np.argsort(distances[i]) if j != i]
+                near = np.asarray(order[: self.MIN_NEIGHBOURS], dtype=int)
+            neighbours.append(near)
+        return neighbours
+
     def _detect_by_correlation(
         self,
         raw: mne.io.BaseRaw,
         picks: np.ndarray
     ) -> Tuple[Set[str], dict]:
-        """Detect channels poorly correlated with neighbors."""
+        """Detect channels poorly correlated with their montage neighbours.
+
+        P1-F18: the comparison is against **montage neighbours** (within
+        ``NEIGHBOUR_RADIUS_M``) and uses ``np.nanmedian``, so a flat channel
+        (whose correlation row is NaN) neither disables the criterion for
+        every other channel nor stays unflagged: flat channels are bad
+        outright, and every other channel's score stays finite.
+        """
+        n = len(picks)
+        if n < 2:
+            return set(), {}
+
         data = raw.get_data(picks=picks)
 
-        # Compute correlation matrix
+        # Flat channels are bad outright and excluded from the comparison.
+        variance = np.var(data, axis=1)
+        ptp = np.ptp(data, axis=1)
+        flat = (variance <= self.FLAT_VARIANCE_FLOOR) | (ptp == 0.0)
+
         corr_matrix = np.corrcoef(data)
+        neighbours = self._neighbour_indices(raw, picks)
 
-        # For each channel, compute median correlation with others
-        median_corrs = np.median(corr_matrix, axis=1)
+        median_corrs = np.full(n, np.nan)
+        for i in range(n):
+            if flat[i]:
+                continue
+            values = corr_matrix[i, neighbours[i]]
+            if values.size:
+                median_corrs[i] = float(np.nanmedian(values))
 
-        # Find channels with low correlation
-        bad_indices = np.where(median_corrs < self.correlation_threshold)[0]
+        bad_channels = set()
+        for i in range(n):
+            if flat[i]:
+                bad_channels.add(raw.ch_names[picks[i]])
+                continue
+            score = median_corrs[i]
+            if not np.isfinite(score) or score < self.correlation_threshold:
+                bad_channels.add(raw.ch_names[picks[i]])
 
-        bad_channels = {raw.ch_names[picks[i]] for i in bad_indices}
-        scores = {raw.ch_names[picks[i]]: median_corrs[i] for i in range(len(picks))}
+        scores = {raw.ch_names[picks[i]]: median_corrs[i] for i in range(n)}
 
         return bad_channels, scores
 
@@ -238,10 +315,15 @@ class BadChannelDetector:
         """
         try:
             from autoreject import Ransac
-        except ImportError:
-            print("Warning: autoreject not installed. RANSAC detection unavailable.")
-            print("Install with: pip install autoreject")
-            return set(), {}
+        except ImportError as e:
+            # Never degrade detection silently: a missing backend must
+            # fail the run (F17). The step's check_dependencies()
+            # preflight catches this at construction; this re-raise
+            # covers direct detector use.
+            raise ImportError(
+                f"RANSAC bad-channel detection requires autoreject ({e}). "
+                "Install with: pip install autoreject"
+            ) from e
 
         # RANSAC requires montage for spatial interpolation
         if raw.get_montage() is None:
@@ -311,8 +393,15 @@ class BadChannelDetector:
             return bad_channels, scores
 
         except Exception as e:
-            print(f"Warning: RANSAC detection failed: {e}")
-            return set(), {}
+            # B3-K9: never degrade detection silently. The old handler
+            # printed a warning and returned zero bad channels, so a
+            # failing RANSAC path looked like a clean recording. The step
+            # must fail instead.
+            raise RuntimeError(
+                f"RANSAC bad-channel detection failed "
+                f"({type(e).__name__}: {e}); refusing to report zero bad "
+                "channels"
+            ) from e
 
     def _detect_by_deviation(
         self,
@@ -371,10 +460,13 @@ class BadChannelDetector:
         """
         try:
             from pyprep.find_noisy_channels import NoisyChannels
-        except ImportError:
-            print("Warning: pyprep not installed. PREP detection unavailable.")
-            print("Install with: pip install pyprep")
-            return set(), {}
+        except ImportError as e:
+            # Never degrade detection silently (F17): a missing
+            # backend must fail the run.
+            raise ImportError(
+                f"PREP bad-channel detection requires pyprep ({e}). "
+                "Install with: pip install pyprep"
+            ) from e
 
         # PREP requires montage
         if raw.get_montage() is None:
@@ -420,8 +512,14 @@ class BadChannelDetector:
             return bad_channels, scores
 
         except Exception as e:
-            print(f"Warning: PREP detection failed: {e}")
-            return set(), {}
+            # B3-K9: never degrade detection silently (mirrors the RANSAC
+            # path): a failing PREP run must fail the step, not report
+            # zero bad channels.
+            raise RuntimeError(
+                f"PREP bad-channel detection failed "
+                f"({type(e).__name__}: {e}); refusing to report zero bad "
+                "channels"
+            ) from e
 
     def get_config(self) -> dict:
         """Get detector configuration as dictionary."""
@@ -529,36 +627,46 @@ def detect_and_interpolate_bad_channels(
     # Separate interpolatable and zero-variance channels
     interpolatable = [ch for ch in bad_channels if ch not in zero_variance_channels]
 
-    # Interpolate if requested (only for non-zero variance channels)
+    # Interpolate if requested (only for non-zero variance channels).
+    # B6-K9/P1-F11: the two `except Exception: print(...)` handlers that used to
+    # silently *drop* the bad channels (when the montage could not be set or the
+    # interpolation failed) are gone. A requested interpolation that cannot run
+    # must fail loudly — dropping channels changes the montage and the sensor
+    # count behind the caller's back.
     if config.get('interpolate', True) and len(interpolatable) > 0:
         # Need montage for interpolation
         if raw.get_montage() is None:
             try:
                 montage = mne.channels.make_standard_montage('standard_1020')
                 raw.set_montage(montage, on_missing='warn', verbose=False)
-            except Exception as e:
-                print(f"Warning: Could not set montage for interpolation: {e}")
-                # Drop zero-variance channels instead
-                if len(zero_variance_channels) > 0:
-                    raw.drop_channels(zero_variance_channels)
-                return raw, bad_channels
+            except (ValueError, RuntimeError) as exc:
+                raise RuntimeError(
+                    f"cannot interpolate {len(interpolatable)} bad channel(s): "
+                    f"no montage on the data and the standard_1020 montage "
+                    f"could not be set ({exc}); refusing to drop channels "
+                    f"silently"
+                ) from exc
 
         # Set only interpolatable channels as bad
         raw.info['bads'] = interpolatable
 
         try:
             raw.interpolate_bads(reset_bads=True, verbose=False)
-        except Exception as e:
-            print(f"Warning: Interpolation failed: {e}")
-            # If interpolation fails, just drop the bad channels
-            if len(interpolatable) > 0:
-                raw.drop_channels(interpolatable)
+        except (ValueError, RuntimeError) as exc:
+            raise RuntimeError(
+                f"interpolation of {len(interpolatable)} bad channel(s) "
+                f"failed ({exc}); refusing to drop channels silently"
+            ) from exc
 
-    # Drop zero-variance channels (cannot be interpolated)
+    # Drop zero-variance channels (cannot be interpolated). This is deliberate
+    # and recorded: the channels are returned in `bad_channels` and logged.
     if len(zero_variance_channels) > 0:
         # Filter to only existing channels
         existing_zero_var = [ch for ch in zero_variance_channels if ch in raw.ch_names]
         if len(existing_zero_var) > 0:
+            logger.warning(
+                "dropping %d zero-variance channel(s) that cannot be "
+                "interpolated: %s", len(existing_zero_var), existing_zero_var)
             raw.drop_channels(existing_zero_var)
 
     return raw, bad_channels

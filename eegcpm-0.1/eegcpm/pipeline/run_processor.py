@@ -4,11 +4,16 @@ This module handles processing multiple runs of the same task for a subject,
 including per-run preprocessing, QC, and preparation for epoch combination.
 """
 
+import logging
+
 from pathlib import Path
 from typing import List, Dict, Optional, Any
 from dataclasses import dataclass, field
 import mne
 from ..data.bids_utils import BIDSFile, find_subject_runs, read_raw_eeg
+from ..core.config import load_preprocessing_spec
+from ..core.config_hash import resolved_config_hash
+from ..core.paths import clear_run_outputs, fail_run_outputs, find_preprocessed_raw
 from ..modules.preprocessing import PreprocessingPipeline
 from ..modules.qc.preprocessed_qc import PreprocessedQC
 from ..modules.qc.multirun_qc_report import MultiRunQCReport
@@ -73,6 +78,9 @@ class RunProcessingResult:
     logs: Optional[List[str]] = None  # Processing logs for UI display
 
 
+logger = logging.getLogger(__name__)
+
+
 class RunProcessor:
     """Process multiple runs of a task for a single subject."""
 
@@ -111,8 +119,12 @@ class RunProcessor:
         if self.verbose:
             try:
                 print(*args, **kwargs)
-            except BrokenPipeError:
-                pass  # Ignore broken pipe errors in non-verbose contexts
+            except BrokenPipeError as exc:
+                # stdout was closed (piped into `head` etc.). Record it and
+                # stop printing instead of silently swallowing the condition
+                # (P1-F11).
+                logger.debug("stdout closed, dropping verbose output: %s", exc)
+                self.verbose = False
 
     def process_subject_task(
         self,
@@ -197,6 +209,11 @@ class RunProcessor:
         output_dir.mkdir(parents=True, exist_ok=True)
         logs.append(f"Output directory: {output_dir}")
 
+        # This run is about to be (re)processed: drop stale outputs so
+        # a failed re-run cannot leave the previous FIF behind next to
+        # the new FAILED sidecar.
+        clear_run_outputs(output_dir)
+
         # Create processing state (filesystem-based, for CLI/UI sync)
         processing_state = create_processing_state(
             subject_id=subject_id,
@@ -219,6 +236,9 @@ class RunProcessor:
             )
             self.state_manager.save_state(workflow)
 
+        # A run that succeeds and then crashes must not keep its outputs:
+        # initialise here so the except block can rewrite them (N4/F2).
+        preproc_result = None
         try:
             # Load data
             load_step = StepRecord(
@@ -252,21 +272,43 @@ class RunProcessor:
                 started_at=datetime.now()
             )
 
-            # Get steps from config
-            preproc_config = self.config.get('preprocessing', self.config)
-            steps = preproc_config.get('steps', [])
+            # Get steps from the single validated preprocessing schema
+            # (named chain or explicit step list).
+            spec = load_preprocessing_spec(self.config)
 
             # Create modular pipeline
-            pipeline = PreprocessingPipeline(steps=steps, output_dir=output_dir)
-            preproc_result = pipeline.process(raw, subject_id=subject_id)
+            pipeline = PreprocessingPipeline(spec.pipeline_steps(), output_dir=output_dir)
+            # P1-F7/R3: the workflow row carries the resolved-config hash of the
+            # pipeline that actually ran (same value as the JSON sidecar). This
+            # entry point always (re)processes the run — there is no
+            # COMPLETED/EXCLUDED skip here (the output directory is cleared
+            # above), so a stale result from a different config can never be
+            # resumed; the recorded hash is what lets `cli/preprocess.py`'s
+            # resume check detect the mismatch and reprocess instead of
+            # skipping (ASR scoped audit R3, 2026-10-16).
+            if self.state_manager:
+                workflow.config_hash = resolved_config_hash(pipeline)
+            preproc_result = pipeline.process(
+                raw,
+                subject_id=subject_id,
+                session_id=session,
+                run_id=run,
+            )
 
             # Add detailed preprocessing logs from modular pipeline
             if preproc_result.metadata:
                 meta = preproc_result.metadata
                 print(f"[RUN_PROCESSOR DEBUG] Metadata keys: {list(meta.keys())}")
 
-                # Iterate through step results
-                for step_name, step_meta in meta.items():
+                # Iterate through step results. `metadata` also carries
+                # non-step keys ('step_status', 'degraded', 'excluded',
+                # 'save_error'), so drive the loop from the explicit
+                # step_status mapping and skip anything that is not a
+                # per-step dict.
+                for step_name in meta.get('step_status', {}):
+                    step_meta = meta.get(step_name)
+                    if not isinstance(step_meta, dict):
+                        continue
                     print(f"[RUN_PROCESSOR DEBUG] Processing step: {step_name}, meta: {step_meta}")
 
                     # Montage (process this BEFORE generic skip handling)
@@ -302,7 +344,12 @@ class RunProcessor:
                     # Zapline
                     elif step_name == 'zapline' and step_meta.get('applied'):
                         detected_freq = step_meta.get('detected_freq')
-                        n_components = step_meta.get('n_components_removed', 0)
+                        # B6: `n_components_removed` is now the per-frequency dict
+                        # from pyzaplineplus analytics; the scalar total is the
+                        # readable value for the log line.
+                        n_components = step_meta.get(
+                            'n_components_removed_total',
+                            step_meta.get('n_components_removed', 0))
                         line_reduction = step_meta.get('line_reduction_db', 0)
                         if detected_freq is not None:
                             logs.append(f"✓ Zapline: {detected_freq:.1f} Hz, {n_components} comp, {line_reduction:.1f} dB")
@@ -316,23 +363,16 @@ class RunProcessor:
                     elif step_name.startswith('asr') and step_meta.get('applied'):
                         cutoff = step_meta.get('cutoff', 'unknown')
                         mode = step_meta.get('mode', '')
-                        montage_restored = step_meta.get('montage_restored', False)
+                        montage_present = step_meta.get('montage_present')
 
-                        # Show montage restoration status
-                        montage_str = "✓" if montage_restored else "✗"
-                        logs.append(f"✓ ASR ({mode}): cutoff={cutoff}, montage {montage_str}")
-
-                        # Warn about NaN/Inf if present
-                        if step_meta.get('has_nan_inf'):
-                            pct = step_meta.get('pct_bad_samples', 0)
-                            n_ch = step_meta.get('n_affected_channels', 0)
-                            n_annot = step_meta.get('n_annotations_added', 0)
-                            bad_dur = step_meta.get('total_bad_duration_s', 0)
-                            logs.append(f"  ⚠️ ASR NaN/Inf: {pct:.2f}% samples, {n_ch} channels → {n_annot} segments marked BAD ({bad_dur:.1f}s)")
-
-                        # Warn about montage loss (critical issue)
-                        if not montage_restored:
-                            logs.append(f"  ⚠️ ASR lost montage - RANSAC and ICLabel will fail")
+                        if montage_present is None:
+                            logs.append(f"✓ ASR ({mode}): cutoff={cutoff}")
+                        else:
+                            montage_str = "✓" if montage_present else "✗"
+                            logs.append(f"✓ ASR ({mode}): cutoff={cutoff}, montage {montage_str}")
+                            if not montage_present:
+                                logs.append(
+                                    "  ⚠️ ASR ran without a montage - RANSAC and ICLabel will fail")
 
                     # ICA
                     elif step_name == 'ica' and step_meta.get('applied'):
@@ -380,9 +420,16 @@ class RunProcessor:
             if not preproc_result.success:
                 preproc_step.error_message = str(preproc_result.errors)
 
+            if preproc_result.metadata.get('excluded'):
+                # A recording the pipeline refused to process is
+                # EXCLUDED, never COMPLETED and never FAILED.
+                preproc_step.status = ProcessingStatus.EXCLUDED
+                preproc_step.error_message = (
+                    f"excluded: {preproc_result.metadata['excluded'].get('reason')}")
+
             if self.state_manager:
                 workflow.add_step(preproc_step)
-                workflow.status = ProcessingStatus.COMPLETED if preproc_result.success else ProcessingStatus.FAILED
+                workflow.status = preproc_step.status
                 self.state_manager.save_state(workflow)
 
             # Get processed raw from outputs (key is 'data', not 'raw')
@@ -499,13 +546,31 @@ class RunProcessor:
             logs.append(f"Preprocessing completed: {quality_metrics.quality_status} ({quality_metrics.recommended_action})")
             self._print(f"    ✓ run-{run}: {quality_metrics.quality_status} ({quality_metrics.recommended_action})")
 
-            # Save processing state to filesystem
-            processing_state.update_status('completed')
+            # Save processing state to filesystem. The status must
+            # reflect what actually happened (the old code always wrote
+            # 'completed' even for failed runs).
+            if preproc_result.success:
+                processing_state.update_status('completed')
+            elif preproc_result.metadata.get('excluded'):
+                processing_state.update_status(
+                    'excluded',
+                    error=f"excluded: {preproc_result.metadata['excluded'].get('reason')}")
+            else:
+                processing_state.update_status(
+                    'failed', error=str(preproc_result.errors))
             processing_state.logs = logs
             processing_state.set_metadata(preproc_result.metadata)
             processing_state.set_quality(quality_metrics.quality_status)
+            # Never claim an output file for a failed/excluded run: the
+            # FIF is only written on success.
+            preproc_output = None
+            if preproc_result.success:
+                for out_file in preproc_result.output_files:
+                    if str(out_file).endswith('_preprocessed_raw.fif'):
+                        preproc_output = str(out_file)
+                        break
             processing_state.output_files = {
-                'preprocessed': str(output_dir / f"{subject_id}_preprocessed_raw.fif"),
+                'preprocessed': preproc_output,
                 'qc_report': str(qc_path) if qc_path else None,
             }
             processing_state.save(output_dir)
@@ -523,6 +588,18 @@ class RunProcessor:
         except Exception as e:
             logs.append(f"ERROR: {str(e)}")
             self._print(f"    ✗ run-{run}: {e}")
+
+            # A run that succeeded and then crashed must not keep
+            # success-looking outputs on disk (mirrors the CLI cleanup).
+            if preproc_result is not None and preproc_result.success:
+                fail_run_outputs(
+                    run_output=output_dir,
+                    subject_id=subject_id,
+                    session=session,
+                    run_num=run,
+                    output_files=list(preproc_result.output_files or []),
+                    error=e,
+                )
 
             # Save failed processing state to filesystem
             processing_state.update_status('failed', error=str(e))
@@ -553,6 +630,12 @@ class RunProcessor:
         qc_metrics_json: Optional[Path] = None
     ) -> RunQualityMetrics:
         """Extract quality metrics from preprocessing metadata and QC JSON."""
+
+        # 0 (or negative) means the caller could not determine the original
+        # channel count (the preprocessed FIF was unreadable): record it and
+        # leave the bad-channel percentage unknown instead of inventing one
+        # (B7 rev2 fix 9).
+        unknown_original = n_original <= 0
 
         # Handle None or empty metadata
         if not metadata:
@@ -588,13 +671,23 @@ class RunProcessor:
                 # Calculate pct_clustered from n_clustered and n_bad
                 n_bad = qm.get('n_bad_channels', 0)
                 pct_clustered = (n_clustered / n_bad * 100) if n_bad > 0 else 0.0
-            except Exception as e:
-                # QC JSON loading failed - continue with defaults
-                pass
+            except (OSError, ValueError, KeyError) as exc:
+                # QC JSON loading failed: keep the defaults but record which
+                # file/field failed instead of swallowing it (P1-F11).
+                # (`json.JSONDecodeError` is a ValueError subclass.)
+                logger.warning(
+                    "quality summary: unreadable QC metrics %s (%s)",
+                    qc_metrics_json, exc)
 
-        # Extract bad channels info from bad_channels step
-        bad_channels_step = metadata.get('bad_channels', {})
-        n_bad = bad_channels_step.get('n_bad_channels', 0)
+        # Extract bad channels info: the canonical chain's detector report first
+        # (`bad_channel_detection`, P1-F10), then the legacy `bad_channels`
+        # dialect (B7 rev2 fix 9).
+        detector_meta = metadata.get('bad_channel_detection') or {}
+        if detector_meta:
+            n_bad = len(detector_meta.get('detected') or [])
+        else:
+            bad_channels_step = metadata.get('bad_channels', {})
+            n_bad = bad_channels_step.get('n_bad_channels', 0)
         pct_bad = (n_bad / n_original * 100) if n_original > 0 else 0
 
         # Extract ICA info from ica step
@@ -619,6 +712,12 @@ class RunProcessor:
             quality_status = "excellent"
             recommended = "accept"
 
+        if unknown_original:
+            # The percentage is not computable — never report a false
+            # "excellent" (B7 rev2 fix 9).
+            quality_status = "unknown"
+            recommended = "review"
+
         # Adjust for clustering - only reject/review for severe clustering with high bad channels
         if severity == 'severe':
             if pct_bad > 15:
@@ -639,6 +738,11 @@ class RunProcessor:
 
         # Warnings
         warnings = []
+        if unknown_original:
+            warnings.append(
+                "Original channel count unknown (the preprocessed FIF could not "
+                "be read; see log): bad-channel percentage not computed"
+            )
         if pct_bad > 20:
             warnings.append(f"High bad channel percentage: {pct_bad:.1f}%")
         if severity in ['moderate', 'severe']:
@@ -689,8 +793,12 @@ class RunProcessor:
         """
         results = []
 
-        # Find run directories
-        subject_task_dir = self.output_root / subject_id / f"ses-{session}" / f"task-{task}"
+        # Find run directories. Outputs live under the BIDS subject
+        # prefix (`sub-01/...`), matching _process_single_run().
+        subject_prefix = (
+            subject_id if subject_id.startswith('sub-') else f"sub-{subject_id}"
+        )
+        subject_task_dir = self.output_root / subject_prefix / f"ses-{session}" / f"task-{task}"
 
         if not subject_task_dir.exists():
             return results
@@ -701,10 +809,11 @@ class RunProcessor:
         for run_dir in run_dirs:
             run_id = run_dir.name.replace('run-', '')
 
-            # Check if preprocessed file exists
-            preproc_file = run_dir / f"{subject_id}_preprocessed_raw.fif"
+            # Check if the preprocessed file exists (the output stem is
+            # `{subject}{_ses-X}{_run-Y}`, never the bare subject id).
+            preproc_file = find_preprocessed_raw(run_dir)
 
-            if not preproc_file.exists():
+            if preproc_file is None:
                 continue
 
             # Try to load workflow state
@@ -726,19 +835,31 @@ class RunProcessor:
                         if step.step_name == "preprocessing" and step.metadata:
                             # Get original channel count (need to infer from current + dropped)
                             metadata = step.metadata
-                            if 'bad_channels' in metadata:
-                                bc_info = metadata['bad_channels']
-                                n_detected = len(bc_info.get('detected', []))
-
-                                # Load raw to get current channel count
+                            # P1-F10/B7 rev2: the canonical chain reports the
+                            # detector under `bad_channel_detection`; the legacy
+                            # dialect used `bad_channels`.
+                            detector = (
+                                metadata.get('bad_channel_detection')
+                                or metadata.get('bad_channels')
+                                or {}
+                            )
+                            if detector:
+                                n_original = 0  # 0 = unknown (recorded below)
                                 try:
                                     import mne
                                     raw = mne.io.read_raw_fif(preproc_file, preload=False, verbose=False)
                                     n_current = len(raw.ch_names)
-                                    n_original = n_current + len(bc_info.get('dropped', []))
-                                except:
-                                    n_original = 128  # Default assumption
-                                    n_current = len(bc_info.get('detected', [])) if bc_info.get('detected') else 0
+                                    n_original = n_current + len(detector.get('dropped') or [])
+                                except Exception as exc:
+                                    # Never a silent 128-channel assumption: the
+                                    # failure is recorded and the bad-channel
+                                    # percentage is left unknown (B7 rev2).
+                                    logger.warning(
+                                        "quality summary: could not read %s to "
+                                        "recover the original channel count (%s: %s); "
+                                        "the bad-channel percentage stays unknown",
+                                        preproc_file, type(exc).__name__, exc,
+                                    )
 
                                 # Try to find QC metrics JSON file
                                 qc_json_path = run_dir / f"{subject_id}_ses-{session}_task-{task}_run-{run_id}_qc_metrics.json"

@@ -9,9 +9,11 @@ from .preprocess import preprocess_command
 from .resume import resume_command
 from .import_qc import import_qc_command
 from .epochs import epochs_command, discover_events_command
+from .epochs_select import add_epochs_select_parser, epochs_select_command
 from .source_reconstruct import source_reconstruct_command
 from .connectivity import connectivity_command
-from .features import features_command, add_features_parser
+from .features import features_command, add_features_parser, validate_features_args
+from .hpc import add_hpc_parser, hpc_command
 from .predict import predict_command, add_predict_parser
 
 
@@ -122,6 +124,20 @@ For more information: https://github.com/clivehywong/eegcpm-dev
         help='Task config name for ERP QC (default: auto-detect from task name)'
     )
     preprocess_parser.add_argument(
+        '--sessions',
+        type=str,
+        nargs='+',
+        help='Specific sessions to process (e.g., 01); '
+             'used by `hpc run-unit` for per-unit isolation'
+    )
+    preprocess_parser.add_argument(
+        '--runs',
+        type=str,
+        nargs='+',
+        help='Specific runs to process (e.g., 1 2); '
+             'used by `hpc run-unit` for per-unit isolation'
+    )
+    preprocess_parser.add_argument(
         '--pipeline',
         type=str,
         default='standard',
@@ -141,6 +157,14 @@ For more information: https://github.com/clivehywong/eegcpm-dev
         '--parallel',
         type=int,
         help='Number of parallel jobs (default: 1)'
+    )
+    preprocess_parser.add_argument(
+        '--state-db',
+        type=Path,
+        default=None,
+        help='Override the workflow state database path '
+             '(default: {eegcpm_root}/.eegcpm/state.db); '
+             '`hpc run-unit` passes one DB per work unit'
     )
 
     # Resume command
@@ -267,6 +291,9 @@ For more information: https://github.com/clivehywong/eegcpm-dev
         nargs='+',
         help='Specific runs to combine (e.g., 1 2 3). If not specified, combines all runs.'
     )
+
+    # Trial selection command (filters/sort/split/bins -> selections/<name>/)
+    add_epochs_select_parser(subparsers)
 
     # Discover events command
     discover_parser = subparsers.add_parser(
@@ -400,8 +427,11 @@ For more information: https://github.com/clivehywong/eegcpm-dev
 
     # Features and predict commands (R-002: CLI wiring for L2,
     # primary-config validator, and DUA path enforcement)
-    add_features_parser(subparsers)
+    features_parser = add_features_parser(subparsers)
     add_predict_parser(subparsers)
+
+    # HPC batch commands (SLURM job arrays; a Streamlit monitor page comes later)
+    add_hpc_parser(subparsers)
     connectivity_parser.add_argument(
         '--subjects',
         type=str,
@@ -423,6 +453,11 @@ For more information: https://github.com/clivehywong/eegcpm-dev
     # Parse arguments
     args = parser.parse_args()
 
+    # B4-K6: per-feature-type argument combinations are validated in the argparse
+    # layer, so a bad combination exits 2 with a usage message (not a traceback).
+    if args.command == 'features':
+        validate_features_args(features_parser, args)
+
     if args.command is None:
         parser.print_help()
         sys.exit(1)
@@ -432,13 +467,19 @@ For more information: https://github.com/clivehywong/eegcpm-dev
         if args.command == 'status':
             status_command(args)
         elif args.command == 'preprocess':
-            preprocess_command(args)
+            rc = preprocess_command(args)
+            if rc:
+                sys.exit(int(rc))
         elif args.command == 'resume':
             resume_command(args)
         elif args.command == 'import-qc':
             import_qc_command(args)
         elif args.command == 'epochs':
             epochs_command(args)
+        elif args.command == 'epochs-select':
+            rc = epochs_select_command(args)
+            if rc:
+                sys.exit(int(rc))
         elif args.command == 'discover-events':
             discover_events_command(args)
         elif args.command == 'source-reconstruct':
@@ -449,6 +490,10 @@ For more information: https://github.com/clivehywong/eegcpm-dev
             features_command(args)
         elif args.command == 'predict':
             predict_command(args)
+        elif args.command == 'hpc':
+            rc = hpc_command(args)
+            if rc:
+                sys.exit(int(rc))
         else:
             parser.print_help()
             sys.exit(1)

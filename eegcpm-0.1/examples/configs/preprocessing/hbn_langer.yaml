@@ -1,66 +1,104 @@
 # GOLDEN CONFIG — preprocessing (spec §3.i + §3.s)
-# Deterministic Langer+ASR chain. Any content change breaks the
-# golden-config-hash CI test — change requires a new parity run.
+# YAML only SELECTS the canonical chain; the chain itself is defined in
+# code by build_hbn_langer_chain() (eegcpm/modules/preprocessing/
+# hbn_langer_chain.py) and the per-step parameters below are recorded
+# there. The blocks at the bottom of this file are documentation of the
+# pinned values, NOT consumed configuration — do not re-introduce them
+# as real keys (the schema forbids unknown keys).
+#
+# P1-F7: the preprocessing stage is pinned by the *resolved* config hash
+# (`resolved_config_hash(PreprocessingPipeline('hbn_langer'))`, literal in
+# eegcpm/core/config_hash.py::GOLDEN_RESOLVED_HASHES), not by this file's
+# bytes — a chain or step-parameter change breaks the golden-hash test;
+# editing comments here does not.
+#
+# Per-dataset tuning of the named chain (plan §12.6) goes through an optional
+# `chain_params:` block; omitting it resolves to the pinned defaults above.
+# Example (not enabled here — the defaults are the golden chain):
+#
+# chain_params:
+#   asr_cutoff: 20.0                    # EEGLAB conservative
+#   asr_drift_transition_hz: [0.25, 0.75]  # null disables the high-pass (non-EEGLAB)
+#   asr_max_dims: 0.66
+#   asr_calibration: fixed_first_60s    # or data_driven (EEGLAB auto calibration)
 stage: preprocessing
 variant: hbn_langer
+description: Deterministic Langer+ASR chain (code-defined; see build_hbn_langer_chain)
 steps: hbn_langer        # named chain -> build_hbn_langer_chain()
 is_primary: true
 
-channel_roles:
-  reference_channel: Cz          # typed eeg + is_reference flag
-  eog_channels: [8, 14, 17, 21, 25, 125, 126, 127, 128]  # HydroCel numbers
-  drop_neck_face: true
-  expected_scalp_count: 109
-
-line_noise:
-  method: zapline                # BEFORE low-pass (S19/METH-019)
-  freq: 60.0
-  n_harmonics: 3
-
-filter:
-  type: fir
-  l_freq: 0.1
-  h_freq: 45.0                   # flat passband covers the 2–40 Hz fit band
-  phase: zero
-
-bad_channel_detection:
-  method: langer_stats           # variance + kurtosis + spectrum, >3 SD
-  threshold_sd: 3.0
-  mark_only: true                # interpolation is a separate later step
-  exempt_reference: true         # Cz exempt BEFORE detection
-  max_bad_scalp: 11              # of 109 (per-recording inclusion gate)
-
-interpolate:
-  method: spherical_spline
-  exempt_reference: true
-
-eog_regression:
-  enabled: true
-  solver: lstsq                  # SVD-based, rank/condition diagnostics
-
-robust_pca:
-  enabled: true
-  method: ialm
-  lam: 0.00316227766             # 1/sqrt(max(n_channels=109, n_times=100000)) canonical
-  max_iter: 1000
-  tol: 1.0e-7
-
-asr:
-  enabled: true
-  window_criterion: 0.2          # eegprep WindowCriterion = rejection FRACTION
-  fixed_first_60s: true
-  retain_burst_mask: true        # for the ASR-burden sensitivity covariate
-
-block_rejection:
-  block_seconds: 2.0
-  max_rejected_fraction: 0.20    # hard-fail the recording above this
-
-reref:
-  method: average
-  picks: eeg                     # includes Cz (eeg-typed, is_reference)
-  post_ref_cz_variance_check: true
-  mark_cz_recovered: true
-
-determinism:
-  seed: 20260729
-  fatal_on_required_step_error: true
+# --- Pinned chain parameters (documentation only) ---
+#
+# channel_roles:
+#   reference_channel: Cz          # typed eeg + is_reference flag
+#   eog_channels: [8, 14, 17, 21, 25, 125, 126, 127, 128]  # HydroCel numbers
+#   drop_neck_face: true
+#   expected_scalp_count: 109
+#
+# line_noise:
+#   method: zapline                # BEFORE low-pass (S19/METH-019)
+#   freq: 60.0
+#   n_harmonics: 3
+#
+# filter:
+#   type: fir
+#   l_freq: 0.1
+#   h_freq: 45.0                   # flat passband covers the 2–40 Hz fit band
+#   phase: zero
+#
+# bad_channel_detection:
+#   method: langer_stats           # variance + kurtosis + spectrum, >3 SD
+#   threshold_sd: 3.0
+#   mark_only: true                # interpolation is a separate later step
+#   exempt_reference: true         # Cz exempt BEFORE detection
+#   max_bad_scalp: 11              # of 109 (per-recording inclusion gate)
+#   kurtosis_on_blink_free_samples: true   # B4-D2: +/-200 ms around find_eog_events
+#   relative_near_flat_floor: true         # B4-D2: variance < 1e-3 x median -> flat
+#
+# interpolate:
+#   method: spherical_spline
+#   exempt_reference: true
+#
+# eog_regression:
+#   enabled: true
+#   solver: lstsq                  # single multi-target solve, rank/condition diagnostics
+#
+# robust_pca:
+#   REMOVED from the chain (P1-F2, Checkpoint A decision (a) 2026-10-15):
+#   the pinned IALM solve absorbs most of the ERP into the discarded sparse
+#   component (synthetic retention 2-28%). The step class stays available for
+#   standalone use; the removal is a recorded spec deviation
+#   (HBN_LANGER_SPEC_DEVIATIONS / get_config()['spec_deviations']).
+#
+# asr:
+#   enabled: true
+#   window_criterion: 0.25         # eegprep WindowCriterion = rejection FRACTION
+#   cutoff: 20                     # EEGLAB: aggressive 3, default 5,
+#                                  # conservative 20 (GUI default 20;
+#                                  # Chang et al. 2019 optimal 20-30)
+#   drift_transition_hz: [0.25, 0.75]  # EEGLAB-standard clean_drifts high-pass
+#                                  # on the ASR INPUT (clean_asr requires
+#                                  # high-passed input); write-back is the
+#                                  # high-passed repaired data (no add-back)
+#                                  # and info['highpass'] is set to 0.75 Hz
+#   pinv_tolerance: matlab_max_size_eps(norm)   # eegprep ASR pseudo-inverse
+#                                  # runs under MATLAB's pinv tolerance (R1 —
+#                                  # the real-data blow-up fix; not tunable)
+#   max_dims: 0.66                 # max reconstructed dimensionality (EEGLAB default)
+#   fixed_first_60s: true          # calibration; 'data_driven' = EEGLAB's
+#                                  # automatic clean-window selection (opt-in)
+#   retain_burst_mask: true        # for the ASR-burden sensitivity covariate
+#
+# block_rejection:
+#   block_seconds: 2.0
+#   max_rejected_fraction: 0.20    # hard-fail the recording above this
+#
+# reref:
+#   method: average
+#   picks: eeg                     # includes Cz (eeg-typed, is_reference)
+#   post_ref_cz_variance_check: true
+#   mark_cz_recovered: true
+#
+# determinism:
+#   seed: 20260729
+#   fatal_on_required_step_error: true

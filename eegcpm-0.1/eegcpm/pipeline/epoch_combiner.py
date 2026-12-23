@@ -4,6 +4,8 @@ This module combines epochs from multiple accepted runs of the same task,
 enabling better SNR and more trials for subsequent analysis.
 """
 
+import logging
+
 from pathlib import Path
 from typing import List, Dict, Optional, Any
 from dataclasses import dataclass
@@ -17,6 +19,7 @@ from ..workflow.state import (
     StepRecord,
 )
 from .combined_qc import CombinedQC
+from ..core.paths import find_preprocessed_raw
 from ..data.event_mapping import translate_event_codes, get_event_mapping_for_run
 from datetime import datetime
 
@@ -38,6 +41,9 @@ class EpochCombinationResult:
             self.runs_included = []
         if self.n_epochs_per_run is None:
             self.n_epochs_per_run = {}
+
+
+logger = logging.getLogger(__name__)
 
 
 class EpochCombiner:
@@ -79,8 +85,12 @@ class EpochCombiner:
         if self.verbose:
             try:
                 print(*args, **kwargs)
-            except BrokenPipeError:
-                pass  # Ignore broken pipe errors in non-verbose contexts
+            except BrokenPipeError as exc:
+                # stdout was closed (piped into `head` etc.). Record it and
+                # stop printing instead of silently swallowing the condition
+                # (P1-F11).
+                logger.debug("stdout closed, dropping verbose output: %s", exc)
+                self.verbose = False
 
     def combine_runs(
         self,
@@ -450,9 +460,11 @@ class EpochCombiner:
 
         for result in run_results:
             if result.success and selection.get(result.run, False):
-                # Find the preprocessed raw file
-                raw_file = result.output_path / f"{subject_id}_preprocessed_raw.fif"
-                if raw_file.exists():
+                # Find the preprocessed raw file (stem is
+                # `{subject}{_ses-X}{_run-Y}`, not the bare subject id).
+                raw_file = (find_preprocessed_raw(result.output_path)
+                            if result.output_path else None)
+                if raw_file is not None:
                     selected_runs.append(raw_file)
                     selected_ids.append(result.run)
 

@@ -7,19 +7,63 @@ enabling resume functionality, progress monitoring, and workflow coordination.
 import sqlite3
 import json
 import copy
+import logging
+import math
+import numpy as np
 from dataclasses import dataclass, field, asdict
 from datetime import datetime
 from pathlib import Path
 from typing import List, Dict, Optional, Any
 from enum import Enum
 
+logger = logging.getLogger(__name__)
+
+
+def _finite_float(value: float) -> Any:
+    """Return a strict-JSON-safe representation of a float.
+
+    Non-finite values (±inf/nan) cannot appear in strict JSON
+    (``json.dumps(..., allow_nan=False)``), so they become strings that keep
+    their meaning for provenance readers.
+    """
+    if math.isfinite(value):
+        return value
+    if math.isnan(value):
+        return "nan"
+    return "inf" if value > 0 else "-inf"
+
+
+def _add_column_if_missing(
+    conn: sqlite3.Connection, table: str, column: str, ddl: str
+) -> None:
+    """``ALTER TABLE ... ADD COLUMN`` that tolerates an already-existing column.
+
+    SQLite has no ``ADD COLUMN IF NOT EXISTS`` and ``_init_db`` runs on every
+    connect, so the duplicate-column error is the expected no-op. The only
+    tolerated error is that ``OperationalError`` (message-checked) — a locked
+    database or a malformed schema propagates. The no-op is logged at debug
+    level instead of a bare ``pass`` (B7-A1).
+    """
+    try:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+    except sqlite3.OperationalError as exc:
+        if "duplicate column name" not in str(exc).lower():
+            raise
+        logger.debug("%s.%s already exists: %s", table, column, exc)
+
 
 def _make_json_serializable(obj: Any) -> Any:
-    """Recursively remove non-JSON-serializable objects from nested structures.
+    """Recursively convert to JSON-native types, **keeping** ``None``.
 
-    Removes:
-    - MNE ICA objects
-    - Any other non-serializable objects (converted to type name string)
+    Conversions:
+    - ``np.integer`` → ``int``; ``np.floating`` → ``float``; ``np.bool_`` → ``bool``
+    - ``np.ndarray`` → ``list``
+    - non-finite floats (±inf/nan) → ``"inf"``/``"-inf"``/``"nan"`` (strict JSON)
+    - ``Path`` → ``str``; ``datetime`` → ISO string
+    - MNE ICA objects → ``None``; other non-serializable objects → type-name string
+
+    ``None`` values are preserved (never dropped), so provenance keys such as
+    ``n_calibration_samples`` survive the sidecar round-trip.
     """
     if obj is None:
         return None
@@ -28,19 +72,37 @@ def _make_json_serializable(obj: Any) -> Any:
     if hasattr(obj, '__class__') and obj.__class__.__name__ == 'ICA':
         return None  # Remove ICA objects
 
-    # Handle dictionaries recursively
+    # Handle dictionaries recursively (None values are kept)
     if isinstance(obj, dict):
-        return {k: _make_json_serializable(v) for k, v in obj.items() if _make_json_serializable(v) is not None}
+        return {k: _make_json_serializable(v) for k, v in obj.items()}
 
-    # Handle lists/tuples recursively
+    # Handle lists/tuples recursively (None values are kept)
     if isinstance(obj, (list, tuple)):
-        filtered = [_make_json_serializable(item) for item in obj]
-        # Remove None values from lists
-        return [item for item in filtered if item is not None]
+        return [_make_json_serializable(item) for item in obj]
+
+    # numpy containers/scalars (checked before plain float/bool: np.float64
+    # subclasses float and np.bool_ does not subclass bool)
+    if isinstance(obj, np.ndarray):
+        return [_make_json_serializable(item) for item in obj.tolist()]
+    if isinstance(obj, np.bool_):
+        return bool(obj)
+    if isinstance(obj, np.integer):
+        return int(obj)
+    if isinstance(obj, np.floating):
+        return _finite_float(float(obj))
 
     # Handle primitives and JSON-serializable types
-    if isinstance(obj, (str, int, float, bool)):
+    if isinstance(obj, bool):
         return obj
+    if isinstance(obj, float):
+        return _finite_float(obj)
+    if isinstance(obj, (str, int)):
+        return obj
+
+    if isinstance(obj, Path):
+        return str(obj)
+    if isinstance(obj, datetime):
+        return obj.isoformat()
 
     # Try to serialize - if it fails, return type name
     try:
@@ -57,6 +119,7 @@ class ProcessingStatus(str, Enum):
     COMPLETED = "completed"
     FAILED = "failed"
     SKIPPED = "skipped"
+    EXCLUDED = "excluded"
 
 
 @dataclass
@@ -212,22 +275,12 @@ class WorkflowStateManager:
             """)
 
             # Migration: Add new columns to existing tables if they don't exist
-            try:
-                conn.execute("ALTER TABLE workflows ADD COLUMN current_stage TEXT DEFAULT 'preprocessing'")
-            except sqlite3.OperationalError:
-                pass  # Column already exists
-
-            try:
-                conn.execute("ALTER TABLE workflows ADD COLUMN metadata TEXT")
-            except sqlite3.OperationalError:
-                pass  # Column already exists
-
+            _add_column_if_missing(
+                conn, "workflows", "current_stage", "TEXT DEFAULT 'preprocessing'")
+            _add_column_if_missing(conn, "workflows", "metadata", "TEXT")
             for col, ddl in (("condition", "TEXT NOT NULL DEFAULT ''"),
                              ("run_id", "TEXT NOT NULL DEFAULT ''")):
-                try:
-                    conn.execute(f"ALTER TABLE workflows ADD COLUMN {col} {ddl}")
-                except sqlite3.OperationalError:
-                    pass  # Column already exists
+                _add_column_if_missing(conn, "workflows", col, ddl)
 
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS steps (
@@ -272,8 +325,16 @@ class WorkflowStateManager:
             if state.created_at is None:
                 state.created_at = state.updated_at
 
-            # Serialize metadata
-            metadata_json = json.dumps(state.metadata) if state.metadata else None
+            # Serialize metadata. B3-K5: route through the numpy-aware
+            # encoder — a bare json.dumps raises TypeError on a numpy
+            # scalar (crashing save_state) and writes non-strict JSON
+            # (`-Infinity`) for non-finite floats. The resolved_config /
+            # config_hash / library_versions provenance written by the
+            # preprocessing sidecar makes this path live.
+            metadata_json = (
+                json.dumps(_make_json_serializable(state.metadata))
+                if state.metadata else None
+            )
 
             # Insert or update workflow
             cursor = conn.execute("""

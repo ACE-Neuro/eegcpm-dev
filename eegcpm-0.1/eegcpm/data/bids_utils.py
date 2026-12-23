@@ -9,6 +9,7 @@ import mne
 from pathlib import Path
 from typing import List, Optional, Dict, Tuple
 from dataclasses import dataclass
+import json
 import re
 
 # Supported EEG formats: (extension, file_type_name)
@@ -98,6 +99,14 @@ def read_raw_eeg(input_file: Path):
             }
             channels_to_set = {ch: t for ch,
                                t in misc_channels.items() if ch in raw.ch_names}
+            # Digital trigger/status channels are recorded as regular EEG by
+            # some systems (e.g. Neuroscan BrainVision exports named
+            # "Trigger"); type them as stim so montage/interpolation/source
+            # steps never treat them as EEG electrodes.
+            for ch in raw.ch_names:
+                if (ch.lower() in ('trigger', 'trig', 'status')
+                        and ch not in channels_to_set):
+                    channels_to_set[ch] = 'stim'
             if channels_to_set:
                 raw.set_channel_types(channels_to_set)
         case "fif":
@@ -126,6 +135,22 @@ def read_raw_eeg(input_file: Path):
     channels_to_set = {ch: t for ch, t in extra_eeg_channels.items() if ch in raw.ch_names}
     if channels_to_set:
         raw.set_channel_types(channels_to_set)
+
+    # BIDS sidecar: PowerLineFrequency is the recording's declared line
+    # frequency (50 EU / 60 US). Record it on the info so frequency-aware
+    # consumers (zapline, the QC line-noise metric) do not have to guess or
+    # auto-detect. A missing sidecar or a non-numeric value ("n/a") is a
+    # legitimate no-op; a malformed JSON file fails loudly.
+    sidecar = input_file.with_name(
+        input_file.stem.rsplit("_", 1)[0] + "_eeg.json"
+    )
+    if sidecar.exists():
+        with open(sidecar, encoding="utf-8-sig") as fh:
+            sidecar_meta = json.load(fh)
+        line_freq = sidecar_meta.get("PowerLineFrequency")
+        if isinstance(line_freq, (int, float)) and line_freq > 0:
+            with raw.info._unlock():
+                raw.info["line_freq"] = float(line_freq)
 
     return raw
 
@@ -195,6 +220,37 @@ def find_eeg_run_files(
                     return {"files": [single_file], "file_type": file_type}
 
     return None
+
+
+def parse_run_identity(filename: str, fallback_index: int = 1) -> Tuple[str, str]:
+    """Derive the (session, run) identity a recording is processed under.
+
+    The preprocessing CLI assigns a run identity to every input file: the
+    session comes from the ``ses-`` entity (default ``"01"``) and a file without
+    a ``run-`` entity takes its 1-based position in the task's run list as the
+    run number — a single-file task therefore becomes ``run-1``. This helper is
+    the single source of truth for that rule, shared by
+    ``eegcpm.cli.preprocess`` (per-run identity) and ``eegcpm.pipeline.slurm``
+    (work-unit manifest / artifact paths).
+
+    Parameters
+    ----------
+    filename : str
+        File name (or path) of the BIDS recording, e.g.
+        ``sub-001_ses-01_task-cptvis_run-2_eeg.vhdr``.
+    fallback_index : int
+        The file's 1-based position in the run list used when the file name has
+        no ``run-`` entity.
+
+    Returns
+    -------
+    (session, run) : tuple of str
+        Entity values without their ``ses-``/``run-`` prefixes.
+    """
+    stem = Path(filename).stem
+    session = stem.split('_ses-')[1].split('_')[0] if '_ses-' in stem else "01"
+    run = stem.split('_run-')[1].split('_')[0] if '_run-' in stem else str(fallback_index)
+    return session, run
 
 
 def parse_legacy_task_name(task_name: str) -> Tuple[str, str]:

@@ -4,12 +4,16 @@ This module generates index pages and summary reports for browsing
 QC results across an entire dataset.
 """
 
+import logging
 from pathlib import Path
 from typing import List, Dict, Any, Optional
 from dataclasses import dataclass, field
 import json
 from datetime import datetime
+from ..core.paths import find_preprocessed_raw
 from ..workflow.state import WorkflowStateManager
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -122,9 +126,11 @@ class AggregateReportGenerator:
         quality_counts = {'excellent': 0, 'good': 0, 'acceptable': 0, 'poor': 0}
 
         for run_dir in run_dirs:
-            # Check if preprocessed file exists
-            preproc_file = run_dir / f"{subject_id}_preprocessed_raw.fif"
-            if preproc_file.exists():
+            # Check if the preprocessed file exists (stem carries
+            # session/run, so glob for it rather than hard-coding the
+            # subject-only name).
+            preproc_file = find_preprocessed_raw(run_dir)
+            if preproc_file is not None:
                 summary.n_runs_processed += 1
 
                 # Extract run number from directory name
@@ -161,8 +167,14 @@ class AggregateReportGenerator:
                                         summary.n_runs_rejected += 1
                                     break
 
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        # A broken state row or unexpected metadata must not
+                        # silently drop the run from the quality summary —
+                        # record it (P1-F11).
+                        logger.warning(
+                            "quality summary: state/quality lookup failed for "
+                            "sub-%s ses-%s task-%s run-%s (%s)",
+                            subject_id, session, task, run_id, exc)
 
         summary.quality_summary = quality_counts
 
@@ -176,8 +188,12 @@ class AggregateReportGenerator:
                     import mne
                     epochs = mne.read_epochs(combined_epo, preload=False, verbose=False)
                     summary.combined_epochs = len(epochs)
-                except Exception:
-                    pass
+                except (OSError, ValueError, RuntimeError) as exc:
+                    # An unreadable combined epoch file is reported, not
+                    # silently rendered as "0 epochs" (P1-F11).
+                    logger.warning(
+                        "combined epochs unreadable for sub-%s ses-%s task-%s: %s",
+                        subject_id, session, task, exc)
 
             # Check for combined QC
             combined_qc = combined_dir / f"{subject_id}_ses-{session}_task-{task}_combined_qc.html"

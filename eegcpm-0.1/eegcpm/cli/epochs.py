@@ -2,15 +2,18 @@
 
 from pathlib import Path
 from typing import List, Optional
+import logging
 import mne
 import numpy as np
 
 from eegcpm.core.config import EpochsConfig
 from eegcpm.core.task_config import TaskConfig
-from eegcpm.core.paths import EEGCPMPaths
+from eegcpm.core.paths import EEGCPMPaths, find_preprocessed_raw
 from eegcpm.modules.epochs import EpochExtractionModule
 from eegcpm.modules.qc.epochs_qc import generate_epochs_qc_report
 from eegcpm.data.event_mapping import translate_event_codes, get_event_mapping_for_run, load_events_from_bids_tsv, find_events_tsv
+
+logger = logging.getLogger(__name__)
 
 
 def epochs_command(args):
@@ -147,6 +150,9 @@ def epochs_command(args):
     n_success = 0
     n_failed = 0
     failed_subjects = []
+    # B7-A1: QC reports are side artifacts — a failure must not fail the run,
+    # but it must be recorded (log + summary) instead of printed and forgotten.
+    qc_failures: List[str] = []
 
     for subject_dir in subject_dirs:
         subject_id = subject_dir.name.replace("sub-", "")
@@ -178,8 +184,7 @@ def epochs_command(args):
             run_dirs = sorted(task_dir.glob("run-*"))
             if not run_dirs:
                 # No run subdirectories, check if files are directly in task dir
-                preprocessed_files = list(task_dir.glob("*_preprocessed_raw.fif"))
-                if preprocessed_files:
+                if find_preprocessed_raw(task_dir) is not None:
                     run_dirs = [task_dir]
                 else:
                     print(f"   ⚠️  No runs found, skipping")
@@ -208,12 +213,11 @@ def epochs_command(args):
                 raw_list = []
                 for run_dir in run_dirs:
                     # Find preprocessed raw file
-                    raw_files = list(run_dir.glob("*_preprocessed_raw.fif"))
-                    if not raw_files:
+                    raw_file = find_preprocessed_raw(run_dir)
+                    if raw_file is None:
                         print(f"   ⚠️  No preprocessed file in {run_dir.name}, skipping run")
                         continue
 
-                    raw_file = raw_files[0]
                     print(f"   📖 Loading: {raw_file.name}")
                     raw = mne.io.read_raw_fif(raw_file, preload=True, verbose=False)
                     raw_list.append(raw)
@@ -280,18 +284,28 @@ def epochs_command(args):
                 annotations_match = bool(event_dict) and any(
                     c in event_dict for c in event_codes_to_epoch
                 )
+                # Per-trial metadata from the BIDS events.tsv (when used).
+                # Rows are aligned 1:1 with `events`; the epochs module keeps
+                # the frame in lock-step when event_id filters events and when
+                # epochs are rejected.
+                epochs_metadata = None
+
                 if len(events) == 0 or (semantic_codes and not annotations_match and events_tsv):
                     if events_tsv:
-                        tsv_events, tsv_event_id = load_events_from_bids_tsv(
+                        tsv_events, tsv_event_id, tsv_metadata = load_events_from_bids_tsv(
                             events_tsv,
                             sfreq=raw_combined.info['sfreq'],
                             max_time=raw_combined.times[-1],
                             filter_col='phase',
                             filter_val='main',
+                            return_metadata=True,
                         )
                         if tsv_events is not None:
                             events, event_dict = tsv_events, tsv_event_id
+                            epochs_metadata = tsv_metadata
                             print(f"   ✓ Loaded {len(events)} events from BIDS events.tsv ({list(event_dict.keys())})")
+                            print(f"   ✓ Loaded trial metadata: {len(epochs_metadata)} rows, "
+                                  f"columns {list(epochs_metadata.columns)}")
 
                 # Build event_id from task config to filter which events to epoch
 
@@ -362,7 +376,11 @@ def epochs_command(args):
                     raw_combined,
                     subject=subject,
                     events=events,
-                    event_id=filtered_event_id  # Use filtered event_id
+                    event_id=filtered_event_id,  # Use filtered event_id
+                    metadata=epochs_metadata,
+                    metadata_source=(
+                        str(events_tsv) if epochs_metadata is not None else None
+                    ),
                 )
 
                 if result.success:
@@ -415,8 +433,18 @@ def epochs_command(args):
                                 task=task,
                             )
                             print(f"   📊 QC Report: {qc_report_path.name}")
-                        except Exception as qc_error:
+                        except (OSError, ValueError, RuntimeError, KeyError, TypeError) as qc_error:
+                            # Narrowed from `Exception`; the QC HTML is a side
+                            # artifact (a broken report must not fail a good
+                            # epochs run) but the failure is logged and listed
+                            # in the run summary (B7-A1).
+                            logger.warning(
+                                "QC report generation failed for sub-%s/ses-%s: %s",
+                                subject_id, session_id, qc_error,
+                            )
                             print(f"   ⚠️  QC report generation failed: {qc_error}")
+                            qc_failures.append(
+                                f"{subject_id}/ses-{session_id}: {qc_error}")
 
                     if result.output_files:
                         print(f"   📄 Files: {len(result.output_files)}")
@@ -444,6 +472,11 @@ def epochs_command(args):
         print(f"\nFailed subjects:")
         for subj in failed_subjects:
             print(f"  - {subj}")
+
+    if qc_failures:
+        print(f"\n⚠️  QC reports not generated for {len(qc_failures)} run(s):")
+        for item in qc_failures:
+            print(f"  - {item}")
 
     print()
 
@@ -500,17 +533,15 @@ def discover_events_command(args):
         print(f"{'='*60}")
 
         for run_dir in run_dirs[:1]:
-            # Find preprocessed FIF file
-            fif_files = list(run_dir.glob("*_preprocessed_raw.fif"))
-            if not fif_files:
-                # Try directly in task dir
-                fif_files = list(task_dir.rglob("*_preprocessed_raw.fif"))
+            # Find preprocessed FIF file (run dir first, then task dir)
+            fif_path = find_preprocessed_raw(run_dir)
+            if fif_path is None and run_dir != task_dir:
+                fif_path = find_preprocessed_raw(task_dir)
 
-            if not fif_files:
+            if fif_path is None:
                 print(f"  No preprocessed FIF file found in {run_dir}")
                 continue
 
-            fif_path = fif_files[0]
             print(f"  File: {fif_path.name}")
 
             # Read raw data (just headers, don't load data)
@@ -547,8 +578,13 @@ def discover_events_command(args):
                     for code in unique_codes:
                         count = np.sum(events[:, 2] == code)
                         print(f"     Code {code:>4d}: {count:5d} occurrences")
-                except Exception as e:
-                    print(f"  Error reading events: {e}")
+                except (RuntimeError, ValueError, TypeError) as exc:
+                    # Diagnostic command: `mne.find_events` raises RuntimeError
+                    # when there is no stim channel and ValueError/TypeError for
+                    # unusable event data. Record it (log) and show it (B7-A1).
+                    logger.warning(
+                        "discover-events: find_events failed for %s: %s", fif_path, exc)
+                    print(f"  Error reading events: {exc}")
 
             # Also check for BIDS events.tsv
             bids_events_path = (
