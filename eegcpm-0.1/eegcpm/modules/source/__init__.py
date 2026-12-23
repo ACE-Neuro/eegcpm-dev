@@ -77,6 +77,8 @@ from eegcpm.modules.qc.source_qc import (
 RESERVED_CONDITION_NAMES = frozenset(
     {"roi_names", "sfreq", "excluded_rois", "excluded_reasons"}
 )
+#: Namespace prefix for per-trial provenance arrays in trial archives (never a condition).
+PROVENANCE_TRIAL_PREFIX = "provenance__"
 
 #: The only accepted BEM for the fsaverage template forward (P2-F13 / plan §0.5).
 BEM_FILENAME = "fsaverage-5120-5120-5120-bem-sol.fif"
@@ -370,6 +372,8 @@ class SourceReconstructionModule(EpochsModule):
                 trial_data = self._process_trial_level(
                     selected, inverse_operator, lambda2_trial, labels, label_info,
                     selection["nave"], method_params,
+                    input_epochs=epochs,
+                    row_indices=selection.get("row_indices"),
                 )
 
             n_sources = int(sum(len(s["vertno"]) for s in inverse_operator["src"]))
@@ -598,7 +602,11 @@ class SourceReconstructionModule(EpochsModule):
             raise ValueError(f"duplicate condition name(s): {duplicates}")
 
         for name in names:
-            if name in RESERVED_CONDITION_NAMES or name.startswith("roi_"):
+            if (
+                name in RESERVED_CONDITION_NAMES
+                or name.startswith("roi_")
+                or name.startswith(PROVENANCE_TRIAL_PREFIX)
+            ):
                 raise ValueError(
                     f"condition name {name!r} is reserved: it collides with an "
                     f"output metadata key; rename the condition"
@@ -655,6 +663,7 @@ class SourceReconstructionModule(EpochsModule):
         missing: List[str] = []
         skipped: Dict[str, Dict[str, Any]] = {}
         selected: Dict[str, mne.BaseEpochs] = {}
+        row_positions: Dict[str, np.ndarray] = {}
         warnings: List[str] = []
         # Resolved condition -> event-code mapping (B5-N3): the task-config
         # codes as given *and* the epoch event values they matched. Recorded
@@ -688,6 +697,7 @@ class SourceReconstructionModule(EpochsModule):
                 skipped[name] = {"n_trials": int(n_trials), "reason": "below_min_trials"}
                 continue
             selected[name] = epochs[mask]
+            row_positions[name] = np.flatnonzero(mask).astype(np.int64)
 
         if self.equalize_trials is not None:
             n_target = int(self.equalize_trials)
@@ -706,8 +716,10 @@ class SourceReconstructionModule(EpochsModule):
                     continue
                 idx = np.sort(rng.choice(n_trials, n_target, replace=False))
                 selected[name] = condition_epochs[idx]
+                row_positions[name] = row_positions[name][idx]
             for name in skipped:
                 selected.pop(name, None)
+                row_positions.pop(name, None)
 
         nave = {name: int(len(condition_epochs)) for name, condition_epochs in selected.items()}
         return selected, {
@@ -715,6 +727,7 @@ class SourceReconstructionModule(EpochsModule):
             "conditions_missing": missing,
             "conditions_skipped": skipped,
             "nave": nave,
+            "row_indices": row_positions,
             "resolved_event_codes": resolved_event_codes,
             "warnings": warnings,
         }
@@ -1613,6 +1626,8 @@ class SourceReconstructionModule(EpochsModule):
         label_info: Dict[str, Any],
         nave: Dict[str, int],
         method_params: Optional[Dict[str, Any]],
+        input_epochs: Optional[mne.BaseEpochs] = None,
+        row_indices: Optional[Dict[str, np.ndarray]] = None,
     ) -> Dict[str, Any]:
         """Per-trial inversion via ``apply_inverse_epochs`` (P2-F12).
 
@@ -1623,6 +1638,17 @@ class SourceReconstructionModule(EpochsModule):
         ``mean_flip`` extraction as the evoked path is used so single-trial output is
         signed as well. Each condition array is ``(n_trials, n_rois, n_times)`` with
         at least ``min_trials`` trials.
+
+        Per-trial provenance (enables post-hoc trial exclusion / regrouping without
+        re-inverting):
+        - ``provenance__{cond}__event_samples`` / ``__event_codes`` (int64): exact
+          event sample and code per output trial row (always written).
+        - ``provenance__{cond}__trial_indices`` (int64, when ``input_epochs`` and
+          ``row_indices`` supplied): 0-based row positions into the ``input_epochs``
+          object passed to ``process()`` — index with ``input_epochs.metadata.iloc[idx]``
+          or ``input_epochs.events[idx]`` (NOT ``input_epochs.selection`` raw event
+          numbers, which differ once epochs were dropped). Verified against the
+          condition epochs' event samples/codes and fails loudly on mismatch.
         """
         roi_data = self._roi_metadata(label_info)
 
@@ -1647,9 +1673,37 @@ class SourceReconstructionModule(EpochsModule):
                 verbose=False,
             )
             # (n_trials, n_rois, n_times)
-            roi_data[condition_name] = np.stack(tcs)
+            arr = np.stack(tcs)
+            roi_data[condition_name] = arr
             roi_data[f"{condition_name}_times"] = condition_epochs.times
             roi_data[f"{condition_name}_nave"] = int(nave[condition_name])
+
+            prefix = f"{PROVENANCE_TRIAL_PREFIX}{condition_name}__"
+            roi_data[prefix + "event_samples"] = np.asarray(
+                condition_epochs.events[:, 0], dtype=np.int64
+            )
+            roi_data[prefix + "event_codes"] = np.asarray(
+                condition_epochs.events[:, 2], dtype=np.int64
+            )
+
+            if input_epochs is not None and row_indices is not None:
+                if condition_name not in row_indices:
+                    raise ValueError(
+                        f"row_indices missing for condition {condition_name!r}; "
+                        "refusing to write trial archive without provenance."
+                    )
+                idx = np.asarray(row_indices[condition_name], dtype=np.int64)
+                if (
+                    idx.ndim != 1
+                    or idx.shape[0] != arr.shape[0]
+                    or not np.array_equal(input_epochs.events[idx, 0], condition_epochs.events[:, 0])
+                    or not np.array_equal(input_epochs.events[idx, 2], condition_epochs.events[:, 2])
+                ):
+                    raise ValueError(
+                        f"trial_indices mismatch for condition {condition_name!r}: "
+                        "row positions do not match input_epochs events at those positions."
+                    )
+                roi_data[prefix + "trial_indices"] = idx
 
         roi_data["sfreq"] = float(condition_epochs.info["sfreq"])
         return roi_data
