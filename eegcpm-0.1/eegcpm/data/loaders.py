@@ -16,7 +16,7 @@ def load_raw(
     """
     Load raw EEG data from various formats.
 
-    Supports: .fif, .edf, .bdf, .set, .vhdr, .cnt
+    Supports: .fif, .edf, .bdf, .set, .vhdr, .cnt, .cdt
 
     Args:
         file_path: Path to EEG file
@@ -36,6 +36,7 @@ def load_raw(
         ".set": mne.io.read_raw_eeglab,
         ".vhdr": mne.io.read_raw_brainvision,
         ".cnt": mne.io.read_raw_cnt,
+        ".cdt": mne.io.read_raw_curry,
     }
 
     if suffix not in readers:

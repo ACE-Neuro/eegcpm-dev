@@ -6,51 +6,88 @@ numeric event codes (value) from BIDS events.tsv files.
 
 from pathlib import Path
 from typing import Dict, Union, Optional
+import numpy as np
 import pandas as pd
 
 
+def _format_event_code(value) -> str:
+    """Format a numeric/string trigger value to match MNE annotation strings."""
+    if isinstance(value, (int, np.integer)) and not isinstance(value, bool):
+        return str(int(value))
+    if isinstance(value, (float, np.floating)):
+        f = float(value)
+        return str(int(f)) if f.is_integer() else str(f)
+    s = str(value).strip()
+    if s.endswith(".0") and s[:-2].lstrip("-").isdigit():
+        return str(int(s[:-2]))
+    return s
+
+
 def load_event_mapping_from_bids(
-    events_file: Path
-) -> Dict[str, Union[int, str]]:
-    """Load mapping from trial_type to value from BIDS events.tsv.
+    events_file: Path,
+    on_conflict: str = "raise",
+) -> Dict[str, str]:
+    """Load mapping from trial_type to value/trigger_code from BIDS events.tsv.
 
-    BIDS events.tsv has columns:
-    - trial_type: Semantic event name (e.g., 'target_left', 'target_right')
-    - value: Numeric event code (e.g., 8, 9)
-
-    When MNE loads BIDS .fif files, annotations use the numeric 'value' as
-    description strings, not the semantic 'trial_type' names.
+    Uses the 'value' column when present and yielding usable codes, otherwise falls
+    back to 'trigger_code' (PONT BIDS sidecars use 'trigger_code' rather than 'value',
+    and some BIDS files carry an all-'n/a' 'value' column). Missing codes ('n/a', NaN)
+    are skipped before any conversion.
 
     Parameters
     ----------
     events_file : Path
         Path to BIDS events.tsv file
+    on_conflict : {"raise", "first"}
+        What to do when the same `trial_type` maps to two different codes: raise
+        ``ValueError`` (default, fail loud — a 1:1 dict cannot represent both) or
+        keep the first value. Consistent duplicate rows always deduplicate.
 
     Returns
     -------
     dict
-        Mapping from trial_type (str) to value (int or str)
-        Example: {'target_left': '8', 'target_right': '9'}
+        Mapping from trial_type (str) to code string, e.g. {'target_left': '8'}
     """
-    if not events_file.exists():
+    events_file = Path(events_file)
+    if on_conflict not in ("raise", "first"):
+        raise ValueError(f"Invalid on_conflict {on_conflict!r}; expected 'raise' or 'first'")
+    if not events_file.is_file():
         return {}
 
     df = pd.read_csv(events_file, sep='\t')
 
-    # Check for required columns
-    if 'trial_type' not in df.columns or 'value' not in df.columns:
+    if 'trial_type' not in df.columns:
+        return {}
+    val_cols = [c for c in ('value', 'trigger_code') if c in df.columns]
+    if not val_cols:
         return {}
 
-    # Build mapping: trial_type -> value
-    # Convert value to string to match how MNE stores annotations
-    mapping = {}
-    for _, row in df.iterrows():
-        trial_type = row['trial_type']
-        value = str(int(row['value']))  # Convert to string to match annotations
-        if pd.notna(trial_type) and pd.notna(value):
-            mapping[trial_type] = value
+    # Prefer 'value'; only when 'value' yields no usable mappings (e.g. all 'n/a')
+    # fall back to 'trigger_code' (a conflict within the first non-empty column raises).
+    for val_col in val_cols:
+        mapping: Dict[str, str] = {}
+        for _, row in df.iterrows():
+            trial_type = row['trial_type']
+            raw_val = row[val_col]
+            if pd.isna(trial_type) or pd.isna(raw_val):
+                continue
+            tt = str(trial_type)
+            val = _format_event_code(raw_val)
+            if val.lower() in ("n/a", "nan", ""):
+                continue
+            if tt in mapping:
+                if mapping[tt] == val or on_conflict == "first":
+                    continue
+                raise ValueError(
+                    f"Conflicting values for trial_type {tt!r} in {events_file} "
+                    f"(column {val_col!r}): {mapping[tt]!r} vs {val!r}; a 1:1 dict "
+                    f"cannot represent both (filter rows or pass on_conflict='first')."
+                )
+            mapping[tt] = val
+        if mapping:
+            return mapping
 
-    return mapping
+    return {}
 
 
 def translate_event_codes(
@@ -128,10 +165,8 @@ def load_events_from_bids_tsv(
         event_id: dict mapping trial_type to integer code
         df_valid: pandas.DataFrame with one row per event (same order)
     """
-    import numpy as np
-    import pandas as pd
-
-    if not events_tsv_path.exists():
+    events_tsv_path = Path(events_tsv_path)
+    if not events_tsv_path.is_file():
         return (None, None, None) if return_metadata else (None, None)
 
     df = pd.read_csv(events_tsv_path, sep='\t')
@@ -143,10 +178,12 @@ def load_events_from_bids_tsv(
     if filter_col and filter_val and filter_col in df.columns:
         df = df[df[filter_col] == filter_val]
 
-    # Exclude rows with missing onset/trial_type and beyond max_time
-    valid = df['onset'].notna() & df[trial_type_col].notna()
+    # Coerce non-numeric onset strings to NaN and exclude them along with missing
+    # onsets/trial_type and events beyond max_time (no float('...') crash).
+    onset_num = pd.to_numeric(df['onset'], errors='coerce')
+    valid = onset_num.notna() & df[trial_type_col].notna()
     if max_time is not None:
-        valid = valid & (df['onset'] <= max_time)
+        valid = valid & (onset_num <= float(max_time))
     df_valid = df[valid]
 
     if len(df_valid) == 0:
@@ -154,10 +191,12 @@ def load_events_from_bids_tsv(
 
     unique_types = sorted(df_valid[trial_type_col].unique())
     event_id = {tt: i + 1 for i, tt in enumerate(unique_types)}
+    valid_onsets = onset_num[valid].to_numpy(dtype=float)
 
+    # round() avoids IEEE754 truncation (e.g. int(1.005*1000) == 1004 instead of 1005)
     events = np.array([
-        [int(onset * sfreq), 0, event_id[trial_type]]
-        for onset, trial_type in zip(df_valid['onset'], df_valid[trial_type_col])
+        [int(round(float(onset) * float(sfreq))), 0, event_id[trial_type]]
+        for onset, trial_type in zip(valid_onsets, df_valid[trial_type_col])
     ], dtype=int)
 
     if return_metadata:
@@ -194,15 +233,24 @@ def find_events_tsv(
     """
     eeg_dir = bids_root / f"sub-{subject}" / f"ses-{session}" / "eeg"
 
-    # Try with run number first
-    if run:
-        candidate = eeg_dir / f"sub-{subject}_ses-{session}_task-{task}_run-{run}_events.tsv"
-        if candidate.exists():
-            return candidate
+    # Try with run number first (exact, then zero-padded two-digit form for BIDS run-01)
+    if run is not None and str(run) != "":
+        run_str = str(run)
+        run_candidates = [run_str]
+        if run_str.isdigit():
+            padded = f"{int(run_str):02d}"
+            unpadded = str(int(run_str))
+            for r in (padded, unpadded):
+                if r not in run_candidates:
+                    run_candidates.append(r)
+        for r in run_candidates:
+            candidate = eeg_dir / f"sub-{subject}_ses-{session}_task-{task}_run-{r}_events.tsv"
+            if candidate.is_file():
+                return candidate
 
     # Fall back to without run number
     candidate = eeg_dir / f"sub-{subject}_ses-{session}_task-{task}_events.tsv"
-    if candidate.exists():
+    if candidate.is_file():
         return candidate
 
     return Path()
@@ -235,10 +283,9 @@ def get_event_mapping_for_run(
     dict
         Event mapping for this run
     """
-    # Build path to events.tsv
-    events_file = (
-        bids_root / f"sub-{subject}" / f"ses-{session}" / "eeg" /
-        f"sub-{subject}_ses-{session}_task-{task}_run-{run}_events.tsv"
+    events_file = find_events_tsv(
+        Path(bids_root), subject=subject, session=session, task=task, run=run
     )
-
+    if not events_file.is_file():
+        return {}
     return load_event_mapping_from_bids(events_file)
