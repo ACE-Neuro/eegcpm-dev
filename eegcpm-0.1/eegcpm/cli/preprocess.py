@@ -1,7 +1,7 @@
 """Preprocess command for EEGCPM CLI."""
 
 from pathlib import Path
-from typing import List
+from typing import Any, Dict, List, Optional
 from datetime import datetime
 import yaml
 import mne
@@ -27,7 +27,6 @@ from ..core.task_config import TaskConfig
 from ..modules.qc.quality_assessment import extract_metrics_from_qc_result
 from ..modules.qc.metrics_io import save_qc_metrics_json
 from ..data.bids_utils import (
-    supported_formats,
     find_eeg_run_files,
     read_raw_eeg,
     parse_run_identity,
@@ -214,8 +213,7 @@ def preprocess_command(args):
             try:
                 # Find input files (may be multiple runs)
                 input_files_response = _find_input_files(
-                    args.project, subject_id, task)
-                print(input_files_response)
+                    args.project, subject_id, task, bids_root=paths.bids_root)
                 input_files = input_files_response.get("files", None)
                 if not input_files:
                     console.print(
@@ -349,8 +347,6 @@ def preprocess_command(args):
                         )
                         workflow.add_step(load_step)
                         manager.save_state(workflow)
-                        raw = None
-                        print("read raw eeg enter...")
                         raw = read_raw_eeg(input_file)
                         # match extension:
                         #     case "vhdr":
@@ -771,75 +767,45 @@ def _get_subject_list(args, console, paths: EEGCPMPaths) -> List[str]:
         return subjects
 
 
-def _find_input_files(project_root: Path, subject_id: str, task: str) -> dict["files": List[Path], "file_type": str]:
+def _find_input_files(
+    project_root: Path,
+    subject_id: str,
+    task: str,
+    bids_root: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Find input EEG files for a subject/task across sessions (any `ses-*` or sessionless).
+
+    Resolves BIDS roots in priority order (`bids_root` if given, then
+    `project_root/bids`, then `project_root` — matching `EEGCPMPaths.bids_root`
+    where `{project}/bids` is canonical), taking the first root with non-empty
+    matches for the subject. Delegates session/run/format detection to
+    `find_eeg_run_files` (format priority FIF first, `_run-*` preferred over
+    run-less single files). Returns `{"files": [], "file_type": "NOT_FOUND"}`
+    when nothing matches.
     """
-    Find all input EEG files for subject/task.
+    clean_subject = str(subject_id).removeprefix("sub-")
+    project_root = Path(project_root)
 
-    Returns list of files (multiple if runs exist, single file otherwise).
-    """
-    files = []
+    candidate_roots = []
+    if bids_root is not None:
+        candidate_roots.append(Path(bids_root))
+    candidate_roots.extend([project_root / "bids", project_root])
 
-    # Try project_root directly as BIDS (common case)
-    eeg_dir = project_root / f"sub-{subject_id}" / "ses-01" / "eeg"
-    subject_dir = project_root / f"sub-{subject_id}"
+    seen_roots = set()
+    for root in candidate_roots:
+        key = str(root.resolve())
+        if key in seen_roots:
+            continue
+        seen_roots.add(key)
+        subject_dir = root / f"sub-{clean_subject}"
+        if not subject_dir.is_dir():
+            continue
+        result = find_eeg_run_files(
+            subject_dir=subject_dir,
+            subject_id=clean_subject,
+            task=task,
+        )
+        if result is not None and result.get("files"):
+            return {"files": result["files"], "file_type": result["file_type"]}
 
-    if eeg_dir.exists():
-        print("task:\t", task)
-        print("subject_id:\t", subject_id)
-        print("eeg_dir:\t", eeg_dir)
-
-        # Search for files in order of format preference (legacy)
-        # for ext, file_type in supported_formats:
-        #     # Look for run-based files first (multiple runs)
-        #     run_files = sorted(eeg_dir.glob(f"sub-{subject_id}_ses-01_task-{task}_run-*_eeg.{ext}"))
-        #     if run_files:
-        #         print(f"Found {file_type} type with {len(run_files)} run(s)!")
-        #         return {"files": run_files, "file_type": file_type}
-
-        #     # Look for single file without run number
-        #     single_file = eeg_dir / f"sub-{subject_id}_ses-01_task-{task}_eeg.{ext}"
-        #     if single_file.exists():
-        #         print(f"Found {file_type} type (single file)!")
-        #         return {"files": [single_file], "file_type": file_type}
-
-        # Search for files in order of format preference (Support multiple sessions)
-        result = find_eeg_run_files(subject_dir=subject_dir,
-                           subject_id=subject_id, task=task)
-        if result is not None:
-            return result
-
-    # Try without session
-    eeg_dir_no_ses = project_root / f"sub-{subject_id}" / "eeg"
-    if eeg_dir_no_ses.exists():
-        for ext, file_type in supported_formats:
-            # Look for run-based files
-            run_files = sorted(eeg_dir_no_ses.glob(
-                f"sub-{subject_id}_task-{task}_run-*_eeg.{ext}"))
-            if run_files:
-                return {"files": run_files, "file_type": file_type}
-
-            # Look for single file
-            single_file = eeg_dir_no_ses / \
-                f"sub-{subject_id}_task-{task}_eeg.{ext}"
-            if single_file.exists():
-                return {"files": [single_file], "file_type": file_type}
-
-    # Try project_root/bids subdirectory (legacy)
-    eeg_dir_legacy = project_root / "bids" / \
-        f"sub-{subject_id}" / "ses-01" / "eeg"
-    if eeg_dir_legacy.exists():
-        for ext, file_type in supported_formats:
-            # Look for run-based files
-            run_files = sorted(eeg_dir_legacy.glob(
-                f"sub-{subject_id}_ses-01_task-{task}_run-*_eeg.{ext}"))
-            if run_files:
-                return {"files": run_files, "file_type": file_type}
-
-            # Look for single file
-            single_file = eeg_dir_legacy / \
-                f"sub-{subject_id}_ses-01_task-{task}_eeg.{ext}"
-            if single_file.exists():
-                return {"files": [single_file], "file_type": file_type}
-
-    # No files found
-    return {"files": files, "file_type": "NOT_FOUND"}
+    return {"files": [], "file_type": "NOT_FOUND"}
