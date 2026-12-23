@@ -96,13 +96,43 @@ class TaskConfig(BaseModel):
     response_mapping: Optional[ResponseSpec] = Field(None, description="Behavioral response specification")
     binning: Optional[List[BinSpec]] = Field(None, description="Trial binning specifications")
 
-    # Optional explicit metadata column holding condition labels (default None =
-    # legacy matching against metadata 'trial_type' via ConditionSpec.event_codes).
+    # Explicit metadata condition column / BIDS events.tsv selection (optional, additive).
+    # When condition_column is None, legacy event-code based epoching and TrialSorter
+    # matching against 'trial_type' via ConditionSpec.event_codes are unchanged.
     condition_column: Optional[str] = Field(
         None,
-        description="Metadata column holding condition labels (e.g. 'condition'); "
-                    "when set, condition selection matches ConditionSpec.name "
-                    "(and event_codes) against this column",
+        description="Metadata column holding condition labels (e.g. 'condition' or "
+                    "'condition_label'). When set, per-run epoching labels events by this "
+                    "column and TrialSorter condition selection matches ConditionSpec.name "
+                    "(and event_codes) against this metadata column.",
+    )
+    stimulus_event_types: Optional[List[str]] = Field(
+        None,
+        description="Values of stimulus_event_col marking epochable stimulus rows "
+                    "in events.tsv (e.g. ['stimulus_onset']); response/task rows excluded",
+    )
+    stimulus_event_col: str = Field(
+        "trial_type",
+        description="Column in events.tsv matched against stimulus_event_types",
+    )
+    outcome_event_types: Optional[List[str]] = Field(
+        None,
+        description="trial_type values that count as trial outcomes when enriching "
+                    "stimulus rows (e.g. excludes ITI premature_response taps)",
+    )
+    condition_value_map: Optional[Dict[str, str]] = Field(
+        None,
+        description="Optional mapping from raw condition_column values to clean "
+                    "condition labels (e.g. SWM trigger codes '135' -> 'empty_open')",
+    )
+    tsv_filter_col: Optional[str] = Field(
+        None,
+        description="Optional events.tsv column to filter rows on (e.g. 'phase'); "
+                    "None means no column filter (no implicit phase=='main' filter)",
+    )
+    tsv_filter_val: Optional[Any] = Field(
+        None,
+        description="Value required in tsv_filter_col (only applied when tsv_filter_col is set)",
     )
 
     # ERP components to extract (for ERP feature extraction stage)

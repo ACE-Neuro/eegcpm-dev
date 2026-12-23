@@ -487,6 +487,22 @@ class EpochsConfig(BaseModel):
         description="Decimation factor to reduce sampling rate"
     )
 
+    # Opt-in cached per-epoch EEG QC metrics in epochs.metadata
+    compute_eeg_metrics: bool = Field(
+        default=False,
+        description="Compute per-epoch EEG peak-to-peak and BAD-annotation overlap metrics in metadata"
+    )
+
+    # Optional explicit BIDS events.tsv row filter (replaces implicit phase=='main')
+    tsv_filter_col: Optional[str] = Field(
+        default=None,
+        description="Optional events.tsv column to filter on before epoching",
+    )
+    tsv_filter_val: Optional[Any] = Field(
+        default=None,
+        description="Value required in tsv_filter_col when tsv_filter_col is set",
+    )
+
     # QC generation
     generate_qc: bool = Field(
         default=True,
