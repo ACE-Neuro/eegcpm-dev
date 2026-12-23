@@ -84,6 +84,11 @@ all = [
     "eegprep>=0.0.4",
     "eeglabio>=0.1.3",
 ]
+stats = [
+    # Optional statistics helpers for group ERP / component models (kept out of
+    # the exact-pinned pipeline extra so golden resolved hashes are unaffected).
+    "statsmodels>=0.14",
+]
 dev = [
     "pytest>=7.0",
     "pytest-cov>=4.0",
