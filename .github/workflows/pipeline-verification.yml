@@ -29,14 +29,17 @@ jobs:
           python-version: "3.13"
           cache: pip
 
-      - name: Install the verified pipeline environment
+      - name: Install the verified pipeline and UI test environment
+        # `ui` is included because unit tests exercise eegcpm/ui/pages/9_trial_sorting.py
+        # and its Streamlit AppTest (which importorskip's streamlit_local_storage).
+        # Both must RUN on CI, never silently skip.
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[pipeline]" pytest pytest-cov
+          pip install -e ".[pipeline,ui]" pytest pytest-cov
 
-      - name: Assert the optional pipeline backends are importable
+      - name: Assert the optional pipeline and UI backends are importable
         # A missing backend must fail the job here, not silently skip a step.
-        run: python -c "import eegprep, pyzaplineplus, eeglabio, autoreject, mne_icalabel; print('pipeline backends OK')"
+        run: python -c "import eegprep, pyzaplineplus, eeglabio, autoreject, mne_icalabel, streamlit, streamlit_local_storage, plotly; print('pipeline and UI backends OK')"
 
       - name: Cache fsaverage
         id: fsaverage-cache

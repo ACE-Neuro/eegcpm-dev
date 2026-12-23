@@ -44,6 +44,9 @@ dependencies = [
 ui = [
     "streamlit>=1.20",
     "plotly>=5.0",
+    # Imported unconditionally by eegcpm/ui/session_persistence.py; required by
+    # page-9 AppTest tests so they never silently skip in CI.
+    "streamlit-local-storage==0.0.25",
 ]
 neural = [
     "torch>=2.0",
