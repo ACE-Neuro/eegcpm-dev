@@ -25,6 +25,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 import mne
 import numpy as np
 import pandas as pd
+from scipy.optimize import linear_sum_assignment
 
 from eegcpm.data.event_mapping import (
     load_events_from_bids_tsv,
@@ -32,6 +33,16 @@ from eegcpm.data.event_mapping import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+class DuplicateEventSamplesError(ValueError):
+    """Raised when matched EEG event sample positions are not unique.
+
+    Distinct from 1 ms rounding: duplicate samples here mean either collapsed
+    marker timestamps (many events at the same sample) or timestamps too close
+    to resolve at the current sampling rate. Refusing silently to merge/drop
+    events prevents fabricating trials; callers may exclude the run explicitly.
+    """
 
 
 @dataclass
@@ -265,6 +276,139 @@ def _enrich_with_outcomes(
     return md
 
 
+def _match_tsv_rows_to_nearest_markers(
+    tsv_samples: np.ndarray,
+    tsv_codes: List[int],
+    marker_samples: np.ndarray,
+    marker_codes: List[Optional[int]],
+    *,
+    tol_samples: int,
+    tolerance_s: float,
+    context: str,
+    strict_marker_bijection: bool = False,
+) -> np.ndarray:
+    """Pair each TSV row to a unique same-code marker via minimum-cost assignment.
+
+    Order-independent: handles non-monotonic `.vmrk` / `events.tsv` arrival order
+    and (when ``strict_marker_bijection`` is False) TSV subsets of same-code
+    markers (`tsv_filter_col`). Within each trigger code, solves exact minimum-cost
+    bipartite assignment (`scipy.optimize.linear_sum_assignment`) minimizing
+    squared distance ``sum (marker_sample - tsv_sample)**2`` (plus a tiny
+    lower-order rank tie-break). Because squared distance is a strictly convex
+    (Monge) cost on 1D sorted points, its minimum-cost assignment is guaranteed
+    non-crossing (chronology-preserving) in both strict 1:1 and leftover-marker
+    subset modes. Out-of-tolerance pairs get a prohibitive cost that is explicitly
+    verified after assignment, and a post-solve monotonicity check asserts that
+    matched marker samples never decrease along sorted TSV sample positions.
+
+    Because ``out_samples[j]`` is indexed by TSV row ``j`` and metadata is indexed
+    by the same TSV row, samples and metadata are always permuted together by the
+    caller. Raises ValueError on unmatched rows, insufficient markers, or (when
+    ``strict_marker_bijection=True``) extra raw markers of a selected code.
+    """
+    tsv_samp_arr = np.asarray(tsv_samples, dtype=np.int64)
+    if len(tsv_samp_arr) != len(np.unique(tsv_samp_arr)):
+        raise DuplicateEventSamplesError(
+            f"Duplicate TSV stimulus onset samples in {context} "
+            f"({len(tsv_samp_arr) - len(np.unique(tsv_samp_arr))} duplicate rows at sampling rate): "
+            "two selected stimulus rows map to the same EEG sample — refusing to fabricate epochs."
+        )
+    out_samples = np.full(len(tsv_samples), -1, dtype=np.int64)
+    unique_codes = sorted(set(int(c) for c in tsv_codes))
+
+    for code in unique_codes:
+        t_idx = [j for j, c in enumerate(tsv_codes) if int(c) == code]
+        m_idx = [
+            k for k, mc in enumerate(marker_codes)
+            if mc is not None and int(mc) == code
+        ]
+        # Sort by sample position so ranks i and k follow chronological order
+        t_idx.sort(key=lambda j: int(tsv_samples[j]))
+        m_idx.sort(key=lambda k: int(marker_samples[k]))
+
+        n_t, n_m = len(t_idx), len(m_idx)
+        if n_m < n_t or (strict_marker_bijection and n_m != n_t):
+            raise ValueError(
+                f"Marker/TSV sample count mismatch for {context} (trigger_code={code}): "
+                f"{n_t} TSV stimulus rows vs {n_m} raw markers"
+                + (" (strict 1:1 required when tsv_filter_col is None)" if strict_marker_bijection else "")
+                + " — refusing to misalign or silently drop stimulus markers."
+            )
+        if n_m > n_t:
+            logger.info(
+                "%s: trigger_code=%s has %d raw markers and %d selected TSV rows "
+                "(tsv_filter_col subset); %d unmatched raw markers left un-epoched.",
+                context, code, n_m, n_t, n_m - n_t,
+            )
+
+        t_samp = np.asarray([int(tsv_samples[j]) for j in t_idx], dtype=np.int64)
+        m_samp = np.asarray([int(marker_samples[k]) for k in m_idx], dtype=np.int64)
+        diff = np.abs(t_samp[:, None] - m_samp[None, :])
+        ranks_t = np.arange(n_t, dtype=np.int64)[:, None]
+        ranks_m = np.arange(n_m, dtype=np.int64)[None, :]
+        rank_mat = np.abs(ranks_t - ranks_m)
+        # Squared distance is Monge (strictly convex in 1D) so its minimum-cost
+        # assignment is non-crossing. Feasible distances are <= tol_samples, so
+        # squared distances are small integers and all costs fit exactly in int64.
+        # Weight w_sq exceeds the maximum possible total rank tie-break term.
+        max_rank_sum = int(rank_mat.max()) * n_t + 1
+        w_sq = max(1, 4 * max_rank_sum)
+        cost_py = [
+            [
+                (int(diff[a, b]) ** 2) * w_sq + int(rank_mat[a, b])
+                if int(diff[a, b]) <= int(tol_samples) else None
+                for b in range(n_m)
+            ]
+            for a in range(n_t)
+        ]
+        feas_vals = [c for row in cost_py for c in row if c is not None]
+        max_feasible = max(feas_vals) if feas_vals else 0
+        # One forbidden edge must cost strictly more than ANY complete all-feasible
+        # assignment (whose total cost is <= n_t * max_feasible), so a perfect
+        # feasible matching is always preferred whenever one exists.
+        big_forbid = n_t * max_feasible + max_rank_sum + 10
+        if big_forbid >= (1 << 62):
+            raise ValueError(f"Marker matching cost scale overflow for {context}")
+        cost_arr = np.array(
+            [[c if c is not None else big_forbid for c in row] for row in cost_py],
+            dtype=np.int64,
+        )
+
+        row_ind, col_ind = linear_sum_assignment(cost_arr)
+        assigned = np.full(n_t, -1, dtype=np.int64)
+        assigned[row_ind] = col_ind
+        bad_local = [
+            a for a in range(n_t)
+            if assigned[a] < 0 or diff[a, assigned[a]] > int(tol_samples)
+        ]
+        if bad_local:
+            unmatched_global = [t_idx[a] for a in bad_local][:10]
+            n_ok = n_t - len(bad_local)
+            raise ValueError(
+                f"Marker/TSV sample tolerance/offset mismatch for {context} "
+                f"(trigger_code={code}): matched {n_ok}/{n_t} TSV stimulus rows to "
+                f"unique raw markers within tolerance {tolerance_s}s ({tol_samples} samples). "
+                f"First unmatched TSV row indices: {unmatched_global} "
+                "(check run pairing / clock offset / tsv_filter_col)."
+            )
+        for a in range(n_t):
+            out_samples[t_idx[a]] = int(m_samp[assigned[a]])
+
+    if len(out_samples) >= 2:
+        ord_t = np.argsort(tsv_samp_arr, kind="stable")
+        if bool(np.any(np.diff(out_samples[ord_t]) < 0)):
+            raise ValueError(
+                f"Non-monotonic matched marker assignment for {context}: matched marker samples "
+                "cross chronologically — refusing to attach swapped metadata."
+            )
+        if len(np.unique(out_samples)) != len(out_samples):
+            raise DuplicateEventSamplesError(
+                f"Duplicate matched EEG event sample positions for {context}: two TSV rows "
+                "matched markers at the same EEG sample — refusing to fabricate epochs."
+            )
+    return out_samples
+
+
 def build_run_events_and_metadata(
     raw: mne.io.BaseRaw,
     *,
@@ -400,34 +544,19 @@ def build_run_events_and_metadata(
             and bool(sel["trigger_code"].notna().all())
         )
         if can_align_markers:
-            sel_trig = [int(round(float(v))) for v in sel["trigger_code"].to_numpy(dtype=float)]
-            stim_code_set = set(sel_trig)
-            m_sub_samples = [
-                int(s) for s, c in zip(marker_events[:, 0].tolist(), marker_codes)
-                if c in stim_code_set
-            ]
-            m_sub_codes = [c for c in marker_codes if c in stim_code_set]
-            if m_sub_codes != sel_trig:
-                raise ValueError(
-                    f"Stimulus trigger sequence mismatch between raw {msource} "
-                    f"({len(m_sub_codes)} stimulus markers) and TSV stimulus rows "
-                    f"({len(sel_trig)} rows) for {tsv_path} (note: tsv_filter_col="
-                    f"{tsv_filter_col!r}). First TSV codes: {sel_trig[:10]}, "
-                    f"first marker codes: {m_sub_codes[:10]}. Refusing to misalign metadata."
-                )
-            m_samples = np.asarray(m_sub_samples, dtype=np.int64)
+            tsv_codes = [int(round(float(v))) for v in sel["trigger_code"].to_numpy(dtype=float)]
             tsv_abs_samples = int(raw.first_samp) + tsv_local_samples
-            diffs = np.abs(m_samples - tsv_abs_samples)
-            if bool(np.any(diffs > tol_samples)):
-                bad_idx = int(np.argmax(diffs))
-                raise ValueError(
-                    f"Marker/TSV sample offset mismatch exceeds tolerance for {tsv_path}: "
-                    f"max diff {int(diffs.max())} samples > {tol_samples} samples ({tolerance_s}s) "
-                    f"at stimulus index {bad_idx} (marker sample {int(m_samples[bad_idx])} vs "
-                    f"TSV sample {int(tsv_abs_samples[bad_idx])}). Check run pairing / clock offset."
-                )
-            ev_samples = m_samples
-            source = f"{msource}+tsv_metadata"
+            ev_samples = _match_tsv_rows_to_nearest_markers(
+                tsv_samples=tsv_abs_samples,
+                tsv_codes=tsv_codes,
+                marker_samples=marker_events[:, 0].astype(np.int64),
+                marker_codes=marker_codes,
+                tol_samples=tol_samples,
+                tolerance_s=float(tolerance_s),
+                context=str(tsv_path),
+                strict_marker_bijection=(tsv_filter_col is None),
+            )
+            source = f"{msource}+tsv_metadata_orderless_match"
         else:
             ev_samples = int(raw.first_samp) + tsv_local_samples
             source = "tsv_metadata_no_usable_markers"
@@ -435,6 +564,14 @@ def build_run_events_and_metadata(
         if "condition_label" in md.columns and md["condition_label"].astype(str).tolist() != cond_labels:
             raise ValueError("events.tsv contains conflicting 'condition_label' column")
         md["condition_label"] = cond_labels
+
+        ev_samples = np.asarray(ev_samples, dtype=np.int64)
+        if len(ev_samples) != len(np.unique(ev_samples)):
+            n_dup = int(len(ev_samples) - len(np.unique(ev_samples)))
+            raise DuplicateEventSamplesError(
+                f"Duplicate EEG event sample positions ({n_dup} duplicate rows) for {tsv_path}; "
+                "timestamps collapsed or unresolvable at current sampling rate — refusing to fabricate epochs"
+            )
 
         order = np.argsort(ev_samples, kind="stable")
         events = np.column_stack([
