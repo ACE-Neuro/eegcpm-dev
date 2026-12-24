@@ -293,17 +293,26 @@ def _match_tsv_rows_to_nearest_markers(
     and (when ``strict_marker_bijection`` is False) TSV subsets of same-code
     markers (`tsv_filter_col`). Within each trigger code, solves exact minimum-cost
     bipartite assignment (`scipy.optimize.linear_sum_assignment`) minimizing
-    ``sum |marker_sample - tsv_sample|``; ties in total sample distance are broken
-    by minimum ``sum |rank_tsv - rank_marker|``, which by the rearrangement
-    inequality selects a non-crossing (chronology-preserving) pairing.
-    Out-of-tolerance pairs get a prohibitive cost and are explicitly verified
-    after assignment so an out-of-tolerance edge can never be accepted silently.
+    squared distance ``sum (marker_sample - tsv_sample)**2`` (plus a tiny
+    lower-order rank tie-break). Because squared distance is a strictly convex
+    (Monge) cost on 1D sorted points, its minimum-cost assignment is guaranteed
+    non-crossing (chronology-preserving) in both strict 1:1 and leftover-marker
+    subset modes. Out-of-tolerance pairs get a prohibitive cost that is explicitly
+    verified after assignment, and a post-solve monotonicity check asserts that
+    matched marker samples never decrease along sorted TSV sample positions.
 
     Because ``out_samples[j]`` is indexed by TSV row ``j`` and metadata is indexed
     by the same TSV row, samples and metadata are always permuted together by the
     caller. Raises ValueError on unmatched rows, insufficient markers, or (when
     ``strict_marker_bijection=True``) extra raw markers of a selected code.
     """
+    tsv_samp_arr = np.asarray(tsv_samples, dtype=np.int64)
+    if len(tsv_samp_arr) != len(np.unique(tsv_samp_arr)):
+        raise DuplicateEventSamplesError(
+            f"Duplicate TSV stimulus onset samples in {context} "
+            f"({len(tsv_samp_arr) - len(np.unique(tsv_samp_arr))} duplicate rows at sampling rate): "
+            "two selected stimulus rows map to the same EEG sample — refusing to fabricate epochs."
+        )
     out_samples = np.full(len(tsv_samples), -1, dtype=np.int64)
     unique_codes = sorted(set(int(c) for c in tsv_codes))
 
@@ -337,13 +346,35 @@ def _match_tsv_rows_to_nearest_markers(
         diff = np.abs(t_samp[:, None] - m_samp[None, :])
         ranks_t = np.arange(n_t, dtype=np.int64)[:, None]
         ranks_m = np.arange(n_m, dtype=np.int64)[None, :]
-        tie_span = np.int64(max(n_t, n_m) + 1)
-        # Distance strictly dominates tie-break; tie-break favors non-crossing pairing
-        cost = diff * (2 * tie_span) + np.abs(ranks_t - ranks_m)
-        inf_cost = np.int64(10**15)
-        cost = np.where(diff <= int(tol_samples), cost, inf_cost)
+        rank_mat = np.abs(ranks_t - ranks_m)
+        # Squared distance is Monge (strictly convex in 1D) so its minimum-cost
+        # assignment is non-crossing. Feasible distances are <= tol_samples, so
+        # squared distances are small integers and all costs fit exactly in int64.
+        # Weight w_sq exceeds the maximum possible total rank tie-break term.
+        max_rank_sum = int(rank_mat.max()) * n_t + 1
+        w_sq = max(1, 4 * max_rank_sum)
+        cost_py = [
+            [
+                (int(diff[a, b]) ** 2) * w_sq + int(rank_mat[a, b])
+                if int(diff[a, b]) <= int(tol_samples) else None
+                for b in range(n_m)
+            ]
+            for a in range(n_t)
+        ]
+        feas_vals = [c for row in cost_py for c in row if c is not None]
+        max_feasible = max(feas_vals) if feas_vals else 0
+        # One forbidden edge must cost strictly more than ANY complete all-feasible
+        # assignment (whose total cost is <= n_t * max_feasible), so a perfect
+        # feasible matching is always preferred whenever one exists.
+        big_forbid = n_t * max_feasible + max_rank_sum + 10
+        if big_forbid >= (1 << 62):
+            raise ValueError(f"Marker matching cost scale overflow for {context}")
+        cost_arr = np.array(
+            [[c if c is not None else big_forbid for c in row] for row in cost_py],
+            dtype=np.int64,
+        )
 
-        row_ind, col_ind = linear_sum_assignment(cost)
+        row_ind, col_ind = linear_sum_assignment(cost_arr)
         assigned = np.full(n_t, -1, dtype=np.int64)
         assigned[row_ind] = col_ind
         bad_local = [
@@ -363,6 +394,18 @@ def _match_tsv_rows_to_nearest_markers(
         for a in range(n_t):
             out_samples[t_idx[a]] = int(m_samp[assigned[a]])
 
+    if len(out_samples) >= 2:
+        ord_t = np.argsort(tsv_samp_arr, kind="stable")
+        if bool(np.any(np.diff(out_samples[ord_t]) < 0)):
+            raise ValueError(
+                f"Non-monotonic matched marker assignment for {context}: matched marker samples "
+                "cross chronologically — refusing to attach swapped metadata."
+            )
+        if len(np.unique(out_samples)) != len(out_samples):
+            raise DuplicateEventSamplesError(
+                f"Duplicate matched EEG event sample positions for {context}: two TSV rows "
+                "matched markers at the same EEG sample — refusing to fabricate epochs."
+            )
     return out_samples
 
 

@@ -172,3 +172,22 @@ def test_greedy_silent_crossing_counterexample_produces_non_crossing_match(tmp_p
     )
     assert b.events[:, 0].tolist() == [50011, 50012]
     assert b.metadata["condition_label"].tolist() == ["condA", "condB"]
+
+
+def test_subset_mode_leftover_markers_counterexamples_never_cross():
+    """Reviewer subset counterexamples: rows [12,24,28] vs markers [-45,2,6,8,24] and rows [4,5,8]."""
+    from eegcpm.data.run_events import _match_tsv_rows_to_nearest_markers
+
+    s1 = _match_tsv_rows_to_nearest_markers(
+        tsv_samples=np.array([12, 24, 28]), tsv_codes=[81, 81, 81],
+        marker_samples=np.array([-45, 2, 6, 8, 24]), marker_codes=[81] * 5,
+        tol_samples=20, tolerance_s=0.02, context="sub1", strict_marker_bijection=False,
+    )
+    assert np.all(np.diff(s1) >= 0), f"crossed assignment: {s1}"
+
+    s2 = _match_tsv_rows_to_nearest_markers(
+        tsv_samples=np.array([4, 5, 8]), tsv_codes=[81, 81, 81],
+        marker_samples=np.array([-54, -34, -22, -8, -2, 4]), marker_codes=[81] * 6,
+        tol_samples=20, tolerance_s=0.02, context="sub2", strict_marker_bijection=False,
+    )
+    assert np.all(np.diff(s2) >= 0), f"crossed assignment: {s2}"
