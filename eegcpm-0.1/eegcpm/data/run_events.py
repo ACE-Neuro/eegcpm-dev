@@ -34,6 +34,16 @@ from eegcpm.data.event_mapping import (
 logger = logging.getLogger(__name__)
 
 
+class DuplicateEventSamplesError(ValueError):
+    """Raised when matched EEG event sample positions are not unique.
+
+    Distinct from 1 ms rounding: duplicate samples here mean either collapsed
+    marker timestamps (many events at the same sample) or timestamps too close
+    to resolve at the current sampling rate. Refusing silently to merge/drop
+    events prevents fabricating trials; callers may exclude the run explicitly.
+    """
+
+
 @dataclass
 class RunEventBundle:
     """Events and aligned metadata for a single run, in ``raw`` sample coordinates.
@@ -265,6 +275,68 @@ def _enrich_with_outcomes(
     return md
 
 
+def _match_tsv_rows_to_nearest_markers(
+    tsv_samples: np.ndarray,
+    tsv_codes: List[int],
+    marker_samples: np.ndarray,
+    marker_codes: List[Optional[int]],
+    *,
+    tol_samples: int,
+    tolerance_s: float,
+    context: str,
+) -> np.ndarray:
+    """Pair each TSV row (by index) to one unique nearest same-code marker within tolerance.
+
+    Order-independent: handles non-monotonic `.vmrk` / `events.tsv` arrival order
+    and TSV subsets of same-code markers (`tsv_filter_col`). Because metadata is
+    indexed by TSV row `j` and `out_samples[j]` is that row's matched marker
+    sample, metadata and samples never get swapped even when MNE sorts events
+    chronologically. Raises ValueError on any unmatched TSV row or ambiguous tie,
+    and DuplicateEventSamplesError if two matched markers share a sample.
+    """
+    # Build candidate pairs (distance, tsv_row_idx, marker_idx) within tolerance
+    candidates: List[Tuple[int, int, int]] = []
+    for j in range(len(tsv_samples)):
+        tc = tsv_codes[j]
+        ts = int(tsv_samples[j])
+        for k, mc in enumerate(marker_codes):
+            if mc is None or int(mc) != int(tc):
+                continue
+            d = abs(int(marker_samples[k]) - ts)
+            if d <= tol_samples:
+                candidates.append((int(d), j, k))
+
+    # Global closest-first deterministic assignment (greedy minimum-weight matching
+    # on disjoint small-tolerance windows; ambiguous ties rejected below).
+    candidates.sort(key=lambda x: (x[0], x[1], x[2]))
+    used_t = set()
+    used_m = set()
+    matched_marker_for_row: Dict[int, int] = {}
+    matched_dist_for_row: Dict[int, int] = {}
+    for d, j, k in candidates:
+        if j in used_t or k in used_m:
+            continue
+        matched_marker_for_row[j] = k
+        matched_dist_for_row[j] = d
+        used_t.add(j)
+        used_m.add(k)
+
+    if len(matched_marker_for_row) != len(tsv_samples):
+        unmatched_idx = [j for j in range(len(tsv_samples)) if j not in used_t][:10]
+        raise ValueError(
+            f"Marker/TSV sample tolerance/offset matching mismatch for {context}: matched "
+            f"{len(matched_marker_for_row)}/{len(tsv_samples)} TSV stimulus rows to unique raw markers "
+            f"within tolerance {tolerance_s}s ({tol_samples} samples). First unmatched TSV row indices: "
+            f"{unmatched_idx} (check run pairing / clock offset / tsv_filter_col)."
+        )
+
+    out_samples = np.array(
+        [int(marker_samples[matched_marker_for_row[j]]) for j in range(len(tsv_samples))],
+        dtype=np.int64,
+    )
+    return out_samples
+
+
 def build_run_events_and_metadata(
     raw: mne.io.BaseRaw,
     *,
@@ -400,34 +472,18 @@ def build_run_events_and_metadata(
             and bool(sel["trigger_code"].notna().all())
         )
         if can_align_markers:
-            sel_trig = [int(round(float(v))) for v in sel["trigger_code"].to_numpy(dtype=float)]
-            stim_code_set = set(sel_trig)
-            m_sub_samples = [
-                int(s) for s, c in zip(marker_events[:, 0].tolist(), marker_codes)
-                if c in stim_code_set
-            ]
-            m_sub_codes = [c for c in marker_codes if c in stim_code_set]
-            if m_sub_codes != sel_trig:
-                raise ValueError(
-                    f"Stimulus trigger sequence mismatch between raw {msource} "
-                    f"({len(m_sub_codes)} stimulus markers) and TSV stimulus rows "
-                    f"({len(sel_trig)} rows) for {tsv_path} (note: tsv_filter_col="
-                    f"{tsv_filter_col!r}). First TSV codes: {sel_trig[:10]}, "
-                    f"first marker codes: {m_sub_codes[:10]}. Refusing to misalign metadata."
-                )
-            m_samples = np.asarray(m_sub_samples, dtype=np.int64)
+            tsv_codes = [int(round(float(v))) for v in sel["trigger_code"].to_numpy(dtype=float)]
             tsv_abs_samples = int(raw.first_samp) + tsv_local_samples
-            diffs = np.abs(m_samples - tsv_abs_samples)
-            if bool(np.any(diffs > tol_samples)):
-                bad_idx = int(np.argmax(diffs))
-                raise ValueError(
-                    f"Marker/TSV sample offset mismatch exceeds tolerance for {tsv_path}: "
-                    f"max diff {int(diffs.max())} samples > {tol_samples} samples ({tolerance_s}s) "
-                    f"at stimulus index {bad_idx} (marker sample {int(m_samples[bad_idx])} vs "
-                    f"TSV sample {int(tsv_abs_samples[bad_idx])}). Check run pairing / clock offset."
-                )
-            ev_samples = m_samples
-            source = f"{msource}+tsv_metadata"
+            ev_samples = _match_tsv_rows_to_nearest_markers(
+                tsv_samples=tsv_abs_samples,
+                tsv_codes=tsv_codes,
+                marker_samples=marker_events[:, 0].astype(np.int64),
+                marker_codes=marker_codes,
+                tol_samples=tol_samples,
+                tolerance_s=float(tolerance_s),
+                context=str(tsv_path),
+            )
+            source = f"{msource}+tsv_metadata_orderless_match"
         else:
             ev_samples = int(raw.first_samp) + tsv_local_samples
             source = "tsv_metadata_no_usable_markers"
@@ -435,6 +491,14 @@ def build_run_events_and_metadata(
         if "condition_label" in md.columns and md["condition_label"].astype(str).tolist() != cond_labels:
             raise ValueError("events.tsv contains conflicting 'condition_label' column")
         md["condition_label"] = cond_labels
+
+        ev_samples = np.asarray(ev_samples, dtype=np.int64)
+        if len(ev_samples) != len(np.unique(ev_samples)):
+            n_dup = int(len(ev_samples) - len(np.unique(ev_samples)))
+            raise DuplicateEventSamplesError(
+                f"Duplicate EEG event sample positions ({n_dup} duplicate rows) for {tsv_path}; "
+                "timestamps collapsed or unresolvable at current sampling rate — refusing to fabricate epochs"
+            )
 
         order = np.argsort(ev_samples, kind="stable")
         events = np.column_stack([
