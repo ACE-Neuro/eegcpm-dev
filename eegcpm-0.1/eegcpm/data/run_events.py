@@ -25,6 +25,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 import mne
 import numpy as np
 import pandas as pd
+from scipy.optimize import linear_sum_assignment
 
 from eegcpm.data.event_mapping import (
     load_events_from_bids_tsv,
@@ -284,56 +285,84 @@ def _match_tsv_rows_to_nearest_markers(
     tol_samples: int,
     tolerance_s: float,
     context: str,
+    strict_marker_bijection: bool = False,
 ) -> np.ndarray:
-    """Pair each TSV row (by index) to one unique nearest same-code marker within tolerance.
+    """Pair each TSV row to a unique same-code marker via minimum-cost assignment.
 
     Order-independent: handles non-monotonic `.vmrk` / `events.tsv` arrival order
-    and TSV subsets of same-code markers (`tsv_filter_col`). Because metadata is
-    indexed by TSV row `j` and `out_samples[j]` is that row's matched marker
-    sample, metadata and samples never get swapped even when MNE sorts events
-    chronologically. Raises ValueError on any unmatched TSV row or ambiguous tie,
-    and DuplicateEventSamplesError if two matched markers share a sample.
+    and (when ``strict_marker_bijection`` is False) TSV subsets of same-code
+    markers (`tsv_filter_col`). Within each trigger code, solves exact minimum-cost
+    bipartite assignment (`scipy.optimize.linear_sum_assignment`) minimizing
+    ``sum |marker_sample - tsv_sample|``; ties in total sample distance are broken
+    by minimum ``sum |rank_tsv - rank_marker|``, which by the rearrangement
+    inequality selects a non-crossing (chronology-preserving) pairing.
+    Out-of-tolerance pairs get a prohibitive cost and are explicitly verified
+    after assignment so an out-of-tolerance edge can never be accepted silently.
+
+    Because ``out_samples[j]`` is indexed by TSV row ``j`` and metadata is indexed
+    by the same TSV row, samples and metadata are always permuted together by the
+    caller. Raises ValueError on unmatched rows, insufficient markers, or (when
+    ``strict_marker_bijection=True``) extra raw markers of a selected code.
     """
-    # Build candidate pairs (distance, tsv_row_idx, marker_idx) within tolerance
-    candidates: List[Tuple[int, int, int]] = []
-    for j in range(len(tsv_samples)):
-        tc = tsv_codes[j]
-        ts = int(tsv_samples[j])
-        for k, mc in enumerate(marker_codes):
-            if mc is None or int(mc) != int(tc):
-                continue
-            d = abs(int(marker_samples[k]) - ts)
-            if d <= tol_samples:
-                candidates.append((int(d), j, k))
+    out_samples = np.full(len(tsv_samples), -1, dtype=np.int64)
+    unique_codes = sorted(set(int(c) for c in tsv_codes))
 
-    # Global closest-first deterministic assignment (greedy minimum-weight matching
-    # on disjoint small-tolerance windows; ambiguous ties rejected below).
-    candidates.sort(key=lambda x: (x[0], x[1], x[2]))
-    used_t = set()
-    used_m = set()
-    matched_marker_for_row: Dict[int, int] = {}
-    matched_dist_for_row: Dict[int, int] = {}
-    for d, j, k in candidates:
-        if j in used_t or k in used_m:
-            continue
-        matched_marker_for_row[j] = k
-        matched_dist_for_row[j] = d
-        used_t.add(j)
-        used_m.add(k)
+    for code in unique_codes:
+        t_idx = [j for j, c in enumerate(tsv_codes) if int(c) == code]
+        m_idx = [
+            k for k, mc in enumerate(marker_codes)
+            if mc is not None and int(mc) == code
+        ]
+        # Sort by sample position so ranks i and k follow chronological order
+        t_idx.sort(key=lambda j: int(tsv_samples[j]))
+        m_idx.sort(key=lambda k: int(marker_samples[k]))
 
-    if len(matched_marker_for_row) != len(tsv_samples):
-        unmatched_idx = [j for j in range(len(tsv_samples)) if j not in used_t][:10]
-        raise ValueError(
-            f"Marker/TSV sample tolerance/offset matching mismatch for {context}: matched "
-            f"{len(matched_marker_for_row)}/{len(tsv_samples)} TSV stimulus rows to unique raw markers "
-            f"within tolerance {tolerance_s}s ({tol_samples} samples). First unmatched TSV row indices: "
-            f"{unmatched_idx} (check run pairing / clock offset / tsv_filter_col)."
-        )
+        n_t, n_m = len(t_idx), len(m_idx)
+        if n_m < n_t or (strict_marker_bijection and n_m != n_t):
+            raise ValueError(
+                f"Marker/TSV sample count mismatch for {context} (trigger_code={code}): "
+                f"{n_t} TSV stimulus rows vs {n_m} raw markers"
+                + (" (strict 1:1 required when tsv_filter_col is None)" if strict_marker_bijection else "")
+                + " — refusing to misalign or silently drop stimulus markers."
+            )
+        if n_m > n_t:
+            logger.info(
+                "%s: trigger_code=%s has %d raw markers and %d selected TSV rows "
+                "(tsv_filter_col subset); %d unmatched raw markers left un-epoched.",
+                context, code, n_m, n_t, n_m - n_t,
+            )
 
-    out_samples = np.array(
-        [int(marker_samples[matched_marker_for_row[j]]) for j in range(len(tsv_samples))],
-        dtype=np.int64,
-    )
+        t_samp = np.asarray([int(tsv_samples[j]) for j in t_idx], dtype=np.int64)
+        m_samp = np.asarray([int(marker_samples[k]) for k in m_idx], dtype=np.int64)
+        diff = np.abs(t_samp[:, None] - m_samp[None, :])
+        ranks_t = np.arange(n_t, dtype=np.int64)[:, None]
+        ranks_m = np.arange(n_m, dtype=np.int64)[None, :]
+        tie_span = np.int64(max(n_t, n_m) + 1)
+        # Distance strictly dominates tie-break; tie-break favors non-crossing pairing
+        cost = diff * (2 * tie_span) + np.abs(ranks_t - ranks_m)
+        inf_cost = np.int64(10**15)
+        cost = np.where(diff <= int(tol_samples), cost, inf_cost)
+
+        row_ind, col_ind = linear_sum_assignment(cost)
+        assigned = np.full(n_t, -1, dtype=np.int64)
+        assigned[row_ind] = col_ind
+        bad_local = [
+            a for a in range(n_t)
+            if assigned[a] < 0 or diff[a, assigned[a]] > int(tol_samples)
+        ]
+        if bad_local:
+            unmatched_global = [t_idx[a] for a in bad_local][:10]
+            n_ok = n_t - len(bad_local)
+            raise ValueError(
+                f"Marker/TSV sample tolerance/offset mismatch for {context} "
+                f"(trigger_code={code}): matched {n_ok}/{n_t} TSV stimulus rows to "
+                f"unique raw markers within tolerance {tolerance_s}s ({tol_samples} samples). "
+                f"First unmatched TSV row indices: {unmatched_global} "
+                "(check run pairing / clock offset / tsv_filter_col)."
+            )
+        for a in range(n_t):
+            out_samples[t_idx[a]] = int(m_samp[assigned[a]])
+
     return out_samples
 
 
@@ -482,6 +511,7 @@ def build_run_events_and_metadata(
                 tol_samples=tol_samples,
                 tolerance_s=float(tolerance_s),
                 context=str(tsv_path),
+                strict_marker_bijection=(tsv_filter_col is None),
             )
             source = f"{msource}+tsv_metadata_orderless_match"
         else:

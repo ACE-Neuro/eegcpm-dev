@@ -111,3 +111,64 @@ def test_duplicate_or_collapsed_marker_samples_raise_typed_error(tmp_path):
             stimulus_event_types=["stimulus_onset"],
         )
     assert issubclass(DuplicateEventSamplesError, ValueError)
+
+
+def test_extra_unfiltered_raw_markers_raise_loudly_when_no_tsv_filter(tmp_path):
+    """Reviewer finding 1: when tsv_filter_col is None, 2 extra same-code raw markers must fail loudly."""
+    sfreq = 200.0
+    info = mne.create_info(["Fz"], sfreq, ["eeg"])
+    raw = mne.io.RawArray(np.zeros((1, 30000)), info, verbose=False)
+    # 7 markers of code 81 at 10..70 s; TSV has only 5 stimulus rows (no filter_col given)
+    onsets = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0]
+    raw.set_annotations(mne.Annotations(onsets, [0.01] * 7, ["Stimulus/81"] * 7), verbose=False)
+    rows = [{"onset": o, "trial_type": "stimulus_onset", "trigger_code": 81, "condition": "c"} for o in onsets[:5]]
+    tsv = tmp_path / "extra.tsv"
+    _write_tsv(tsv, rows)
+    with pytest.raises(ValueError, match="mismatch"):
+        build_run_events_and_metadata(
+            raw, events_tsv=tsv, condition_column="condition",
+            stimulus_event_types=["stimulus_onset"],
+            tsv_filter_col=None,
+        )
+
+
+def test_greedy_false_rejection_counterexample_succeeds_via_exact_matching(tmp_path):
+    """Reviewer counterexample: A=100000, B=100015, markers M1=100008, M2=100022 (tol=20 samples)."""
+    sfreq = 1000.0
+    info = mne.create_info(["Fz"], sfreq, ["eeg"])
+    raw = mne.io.RawArray(np.zeros((1, 200000)), info, verbose=False)
+    raw.set_annotations(mne.Annotations([100.008, 100.022], [0.001, 0.001], ["Stimulus/81", "Stimulus/81"]), verbose=False)
+    rows = [
+        {"onset": 100.000, "trial_type": "stimulus_onset", "trigger_code": 81, "condition": "condA"},
+        {"onset": 100.015, "trial_type": "stimulus_onset", "trigger_code": 81, "condition": "condB"},
+    ]
+    tsv = tmp_path / "fr.tsv"
+    _write_tsv(tsv, rows)
+    b = build_run_events_and_metadata(
+        raw, events_tsv=tsv, condition_column="condition", stimulus_event_types=["stimulus_onset"],
+    )
+    assert b.events[:, 0].tolist() == [100008, 100022]
+    assert b.metadata["condition_label"].tolist() == ["condA", "condB"]
+
+
+def test_greedy_silent_crossing_counterexample_produces_non_crossing_match(tmp_path):
+    """Reviewer counterexample: rows A=50000, B=50010; markers M1=50011, M2=50012 (tol=20).
+
+    Greedy takes B->M1 (d=1) then A->M2 (d=12), silently swapping A and B conditions.
+    Monge minimum-cost non-crossing assignment pairs A->M1 (50011) and B->M2 (50012).
+    """
+    sfreq = 1000.0
+    info = mne.create_info(["Fz"], sfreq, ["eeg"])
+    raw = mne.io.RawArray(np.zeros((1, 200000)), info, verbose=False)
+    raw.set_annotations(mne.Annotations([50.011, 50.012], [0.001, 0.001], ["Stimulus/81", "Stimulus/81"]), verbose=False)
+    rows = [
+        {"onset": 50.000, "trial_type": "stimulus_onset", "trigger_code": 81, "condition": "condA"},
+        {"onset": 50.010, "trial_type": "stimulus_onset", "trigger_code": 81, "condition": "condB"},
+    ]
+    tsv = tmp_path / "cross.tsv"
+    _write_tsv(tsv, rows)
+    b = build_run_events_and_metadata(
+        raw, events_tsv=tsv, condition_column="condition", stimulus_event_types=["stimulus_onset"],
+    )
+    assert b.events[:, 0].tolist() == [50011, 50012]
+    assert b.metadata["condition_label"].tolist() == ["condA", "condB"]
