@@ -6,10 +6,11 @@ Created: 2025-12
 """
 
 from typing import Any, Dict, List, Optional, Tuple, Union
+
 import mne
 import numpy as np
 
-from .base import ProcessingStep
+from .base import ProcessingStep, RecordingExcluded
 
 
 class ICAStep(ProcessingStep):
@@ -82,9 +83,22 @@ class ICAStep(ProcessingStep):
         manual_exclude: Optional[List[int]] = None,
         reject_by_annotation: bool = True,
         l_freq_fit: Optional[float] = None,
+        exclude_eog: bool = True,
+        exclude_ecg: bool = True,
+        max_exclude_fraction: Optional[float] = None,
         enabled: bool = True,
     ):
-        """Initialize ICA step."""
+        """Initialize ICA step.
+
+        ``exclude_eog`` / ``exclude_ecg`` (both default True) independently gate
+        EOG- and ECG-based auto component detection when ``auto_detect_artifacts``
+        is True — useful when an auxiliary ECG channel is noisy/unreliable.
+        ``max_exclude_fraction`` (optional, in (0, 1]) raises ``RecordingExcluded``
+        when more than that fraction of fitted components would be excluded.
+        Independently of config, ICAStep never returns all-zero or non-finite EEG
+        (all components excluded or post-apply signal collapse raises
+        ``RecordingExcluded`` so the recording is excluded, never reported ok).
+        """
         super().__init__(enabled=enabled)
 
         self.method = method
@@ -96,6 +110,15 @@ class ICAStep(ProcessingStep):
         self.manual_exclude = manual_exclude or []
         self.reject_by_annotation = reject_by_annotation
         self.l_freq_fit = l_freq_fit
+        self.exclude_eog = bool(exclude_eog)
+        self.exclude_ecg = bool(exclude_ecg)
+        if max_exclude_fraction is not None:
+            mf = float(max_exclude_fraction)
+            if not np.isfinite(mf) or mf <= 0.0 or mf > 1.0:
+                raise ValueError(f"max_exclude_fraction must be in (0, 1] or None, got {max_exclude_fraction!r}")
+            self.max_exclude_fraction: Optional[float] = mf
+        else:
+            self.max_exclude_fraction = None
 
         # Validate method
         # NOTE: picard and eegprep-picard disabled due to numpy 2.x incompatibility
@@ -319,39 +342,8 @@ class ICAStep(ProcessingStep):
                 'implementation': 'mne'
             }
 
-        # Collect components to exclude
-        exclude_indices = list(self.manual_exclude)
-        auto_detected = {'eog': [], 'ecg': []}
-
-        # Auto-detect artifacts
-        if self.auto_detect_artifacts:
-            # EOG artifacts
-            eog_picks = mne.pick_types(raw.info, eog=True)
-            if len(eog_picks) > 0:
-                try:
-                    eog_indices, eog_scores = ica.find_bads_eog(raw, verbose=False)
-                    auto_detected['eog'] = eog_indices
-                    exclude_indices.extend(eog_indices)
-                except (ValueError, RuntimeError) as exc:
-                    # Record a failed auto-detection (P1-F11) instead of
-                    # reporting an empty (and therefore "clean") result.
-                    auto_detected['eog_error'] = str(exc)
-
-            # ECG artifacts
-            ecg_picks = mne.pick_types(raw.info, ecg=True)
-            if len(ecg_picks) > 0:
-                try:
-                    ecg_indices, ecg_scores = ica.find_bads_ecg(raw, verbose=False)
-                    auto_detected['ecg'] = ecg_indices
-                    exclude_indices.extend(ecg_indices)
-                except (ValueError, RuntimeError) as exc:
-                    auto_detected['ecg_error'] = str(exc)
-
-        # Remove duplicates
-        ica.exclude = sorted(list(set(exclude_indices)))
-
-        # Apply ICA
-        raw_clean = ica.apply(raw.copy(), verbose=False)
+        auto_detected, exclude_indices = self._collect_exclusion_indices(ica, raw)
+        raw_clean = self._apply_exclusions_with_guards(ica, raw, exclude_indices, auto_detected=auto_detected)
 
         # Build metadata
         step_metadata = {
@@ -363,6 +355,9 @@ class ICAStep(ProcessingStep):
             'excluded_indices': ica.exclude,
             'auto_detected': auto_detected,
             'manual_excluded': list(self.manual_exclude),
+            'exclude_eog': self.exclude_eog,
+            'exclude_ecg': self.exclude_ecg,
+            'max_exclude_fraction': self.max_exclude_fraction,
             'ica_object': ica,  # Store for ICLabel or saving
         }
 
@@ -404,6 +399,108 @@ class ICAStep(ProcessingStep):
 
         return True
 
+    def _collect_exclusion_indices(self, ica: mne.preprocessing.ICA, raw: mne.io.BaseRaw):
+        """Collect manual + enabled auto-detected exclusion indices as Python ints."""
+        exclude_indices = [int(i) for i in self.manual_exclude]
+        auto_detected = {'eog': [], 'ecg': []}
+
+        if self.auto_detect_artifacts:
+            if self.exclude_eog and len(mne.pick_types(raw.info, eog=True)) > 0:
+                try:
+                    eog_indices, _ = ica.find_bads_eog(raw, verbose=False)
+                    eog_list = [int(i) for i in eog_indices]
+                    auto_detected['eog'] = eog_list
+                    exclude_indices.extend(eog_list)
+                except (ValueError, RuntimeError) as exc:
+                    auto_detected['eog_error'] = str(exc)
+
+            if self.exclude_ecg and len(mne.pick_types(raw.info, ecg=True)) > 0:
+                try:
+                    ecg_indices, _ = ica.find_bads_ecg(raw, verbose=False)
+                    ecg_list = [int(i) for i in ecg_indices]
+                    auto_detected['ecg'] = ecg_list
+                    exclude_indices.extend(ecg_list)
+                except (ValueError, RuntimeError) as exc:
+                    auto_detected['ecg_error'] = str(exc)
+
+        return auto_detected, exclude_indices
+
+    def _apply_exclusions_with_guards(
+        self,
+        ica: mne.preprocessing.ICA,
+        raw_base: mne.io.BaseRaw,
+        exclude_indices: List[int],
+        auto_detected: Optional[Dict[str, Any]] = None,
+    ) -> mne.io.BaseRaw:
+        """Apply ICA exclusions with hard anti-signal-destruction guards.
+
+        Raises ``RecordingExcluded`` (never silently returns zero/NaN EEG):
+        - all fitted components excluded;
+        - exclusion count above configured ``max_exclude_fraction``;
+        - post-apply EEG non-finite or collapsed to near-zero variance.
+        """
+        ica.exclude = sorted(set(int(i) for i in exclude_indices))
+        n_fitted = int(getattr(ica, 'n_components_', 0) or 0)
+        n_excluded = len(ica.exclude)
+        evidence = {
+            'auto_detected': auto_detected if auto_detected is not None else {},
+            'manual_exclude': [int(i) for i in self.manual_exclude],
+        }
+
+        if n_fitted > 0 and n_excluded >= n_fitted:
+            raise RecordingExcluded(
+                'ica_all_components_excluded',
+                {**evidence, 'n_excluded': n_excluded, 'n_components_fitted': n_fitted},
+            )
+        if (
+            self.max_exclude_fraction is not None
+            and n_fitted > 0
+            and n_excluded > self.max_exclude_fraction * n_fitted
+        ):
+            raise RecordingExcluded(
+                'ica_max_exclude_fraction_exceeded',
+                {
+                    **evidence,
+                    'n_excluded': n_excluded,
+                    'n_components_fitted': n_fitted,
+                    'exclude_fraction': float(n_excluded) / float(n_fitted),
+                    'max_exclude_fraction': float(self.max_exclude_fraction),
+                },
+            )
+
+        eeg_picks = mne.pick_types(raw_base.info, eeg=True, exclude='bads')
+        pre_std = (
+            float(np.median(np.std(raw_base.get_data(picks=eeg_picks), axis=1)))
+            if len(eeg_picks) > 0 else 0.0
+        )
+
+        raw_clean = ica.apply(raw_base.copy(), verbose=False)
+
+        if len(eeg_picks) > 0:
+            d_clean = raw_clean.get_data(picks=eeg_picks)
+            post_std = float(np.median(np.std(d_clean, axis=1)))
+        else:
+            d_clean = np.zeros((1, 1), dtype=float)
+            post_std = 0.0
+
+        if (
+            not np.all(np.isfinite(d_clean))
+            or post_std <= 0.0
+            or (pre_std > 0.0 and post_std < max(1e-15, 1e-6 * pre_std))
+        ):
+            raise RecordingExcluded(
+                'ica_signal_collapse',
+                {
+                    **evidence,
+                    'pre_std_uv': pre_std * 1e6,
+                    'post_std_uv': post_std * 1e6,
+                    'n_excluded': n_excluded,
+                    'n_components_fitted': n_fitted,
+                },
+            )
+
+        return raw_clean
+
     def get_config(self) -> Dict[str, Any]:
         """Get configuration."""
         config = super().get_config()
@@ -412,5 +509,8 @@ class ICAStep(ProcessingStep):
             'n_components': self.n_components,
             'random_state': self.random_state,
             'auto_detect_artifacts': self.auto_detect_artifacts,
+            'exclude_eog': self.exclude_eog,
+            'exclude_ecg': self.exclude_ecg,
+            'max_exclude_fraction': self.max_exclude_fraction,
         })
         return config
